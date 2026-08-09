@@ -11,5 +11,5 @@ mod store;
 pub use errors::StorageError;
 pub use store::{
     ChatStore, ConversationKind, ConversationMeta, ConversationStore, EphemeralKeyStore,
-    IdentityStore, RatchetStateRecord, RatchetStore, SkippedKeyRecord,
+    IdentityStore, MlsStateStore, RatchetStateRecord, RatchetStore, SkippedKeyRecord,
 };

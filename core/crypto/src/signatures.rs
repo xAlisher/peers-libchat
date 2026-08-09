@@ -37,6 +37,20 @@ impl Ed25519SigningKey {
         Self(ed25519_dalek::SigningKey::generate(&mut OsRng))
     }
 
+    /// Reconstruct a signing key from its 32-byte seed (the inverse of
+    /// [`to_bytes`](Self::to_bytes)). Enables persistent identity: save the seed,
+    /// reload it, and recover the same key (hence the same address) across
+    /// restarts.
+    pub fn from_bytes(bytes: &[u8; 32]) -> Self {
+        Self(ed25519_dalek::SigningKey::from_bytes(bytes))
+    }
+
+    /// The 32-byte seed of this signing key, for persistence. Secret material —
+    /// store encrypted (e.g. Android Keystore).
+    pub fn to_bytes(&self) -> [u8; 32] {
+        self.0.to_bytes()
+    }
+
     pub fn sign(&self, msg: &[u8]) -> Ed25519Signature {
         self.0.sign(msg).to_bytes().into()
     }

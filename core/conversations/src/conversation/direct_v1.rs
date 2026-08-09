@@ -27,6 +27,11 @@ impl DirectV1Convo {
         inner_group.add_member(cx, members)?;
         Ok(Self { inner_group })
     }
+
+    // #339: S-independent route_tag accessor (delegates to the inner GroupV1).
+    pub(crate) fn graph_route_tag(&self) -> Option<String> {
+        self.inner_group.graph_route_tag()
+    }
 }
 
 impl Identified for DirectV1Convo {
@@ -47,6 +52,14 @@ where
         self.inner_group.send_content(cx, content)
     }
 
+    fn encrypt_content(
+        &mut self,
+        cx: &mut ServiceContext<S>,
+        content: &[u8],
+    ) -> Result<crate::types::AddressedEnvelope, super::ChatError> {
+        self.inner_group.encrypt_content(cx, content)
+    }
+
     fn handle_frame(
         &mut self,
         cx: &mut ServiceContext<S>,
@@ -64,5 +77,14 @@ where
 
     fn members(&self) -> Result<Vec<Vec<u8>>, ChatError> {
         Convo::<S>::members(&self.inner_group)
+    }
+
+    fn try_route(&self, hint: &str, sealed: &[u8]) -> Option<Vec<u8>> {
+        // #graph-hiding Phase 1: a 1:1 delegates routing to its inner GroupV1.
+        self.inner_group.route_and_unseal(hint, sealed)
+    }
+
+    fn route_tag(&self) -> Option<String> {
+        Convo::<S>::route_tag(&self.inner_group)
     }
 }

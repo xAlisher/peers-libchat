@@ -22,7 +22,18 @@ pub struct Content {
 pub struct ConvoOutcome {
     pub convo_id: ConversationId,
     pub content: Option<Content>,
+    /// #289: additional messages surfaced when applying an inbound commit
+    /// unblocked previously-buffered *future-epoch* frames (out-of-order
+    /// delivery over lossy Waku). Emitted after `content`, in the order they
+    /// were reprocessed. Normally empty.
+    pub extra: Vec<Content>,
     pub members_changed: bool,
+    /// #348: the local member observed it is stuck behind the group's MLS epoch
+    /// and cannot bridge the gap in-band (a persistent future-epoch stall, not a
+    /// transient out-of-order blip). Edge-triggered: set once when the stall is
+    /// first detected. The application surfaces a "you've fallen out of sync"
+    /// notice so the user can ask to be re-added.
+    pub epoch_desync: bool,
 }
 
 impl ConvoOutcome {
@@ -30,7 +41,9 @@ impl ConvoOutcome {
         Self {
             convo_id,
             content: None,
+            extra: Vec::new(),
             members_changed: false,
+            epoch_desync: false,
         }
     }
 }
@@ -78,7 +91,7 @@ impl ConversationClass {
     /// `Unknown(_)` yields `None`.
     pub fn from_kind(kind: &ConversationKind) -> Option<Self> {
         match kind {
-            ConversationKind::GroupV1 => Some(Self::Group),
+            ConversationKind::GroupV1 | ConversationKind::GroupV2 => Some(Self::Group),
             ConversationKind::Unknown(_) => None,
         }
     }

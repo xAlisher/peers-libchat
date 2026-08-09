@@ -20,7 +20,7 @@ fn create_group() {
 
     let convo_id = harness
         .saro()
-        .create_group_convo_v1(&[&raya_id])
+        .create_group_convo_v1(&[&raya_id], "", "")
         .expect("Saro invite Raya ");
     harness.process_until(|h| h.raya().list_conversations().unwrap().len() == 1);
 

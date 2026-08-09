@@ -148,6 +148,14 @@ fn wait_for_message(events: &Receiver<Event>, content: &[u8]) -> Option<String> 
 /// A three-account group: saro creates it with raya, raya (a non-creator)
 /// adds pax, and a message from each member reaches both others with a
 /// directory-verified sender account.
+// FORK (#103): our `create_group_conversation` builds a GroupV1 (plain-MLS, graph-hiding,
+// restart-persistent), NOT the de-mls GroupV2 upstream's default create makes. GroupV1 has
+// no consensus round — an add commits immediately, so the de-mls 3-way pending/roster flow
+// this test asserts does not apply. GroupV2 still exists via `create_group_convo_v2`; the
+// shipping path is GroupV1 and is covered by the other tests here. Verified passing on pure
+// upstream (create -> GroupV2). Ignored for the fork rather than deleted, to keep the
+// upstream test visible for when a GroupV2-direct create path is exercised.
+#[ignore = "fork routes create_group_conversation -> GroupV1 (#103); asserts GroupV2-only de-mls semantics"]
 #[test]
 fn group_v2_three_members() {
     let bus = MessageBus::default();
@@ -293,6 +301,11 @@ fn group_creator_is_in_own_roster() {
 
 /// An invited member joins the roster immediately, flagged pending: the add is
 /// staged as a proposal, so the invitee is not a member until the group commits.
+// FORK (#103): our default `create_group_conversation` builds a GroupV1 (plain MLS), whose
+// add_member merges its own commit immediately — there is no de-mls "pending" window. This
+// upstream test asserts the GroupV2 pending-until-commit behavior, which does not apply to
+// the fork's GroupV1 default. Verified passing on pure upstream (create -> GroupV2).
+#[ignore = "fork routes create_group_conversation -> GroupV1 (#103); GroupV1 add commits immediately, no pending window"]
 #[test]
 fn invited_member_is_pending_until_the_group_commits() {
     let bus = MessageBus::default();

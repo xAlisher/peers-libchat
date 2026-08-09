@@ -37,6 +37,18 @@ impl TestLogosAccount {
         }
     }
 
+    /// Rehydrate an account from a persisted signing key, so its address is
+    /// stable across restarts (persistent-identity path — the address is
+    /// `hex(verifying_key)`, fixed by the signing key). Pair with
+    /// [`Ed25519SigningKey::from_bytes`].
+    pub fn from_signing_key(signing_key: Ed25519SigningKey) -> Self {
+        let verifying_key = signing_key.verifying_key();
+        Self {
+            signing_key,
+            verifying_key,
+        }
+    }
+
     /// The account verifying key; its hex is the account address peers share.
     pub fn public_key(&self) -> &Ed25519VerifyingKey {
         &self.verifying_key

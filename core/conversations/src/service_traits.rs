@@ -17,6 +17,26 @@ pub trait DeliveryService: Debug {
     type Error: Display + Debug;
     fn publish(&mut self, envelope: AddressedEnvelope) -> Result<(), Self::Error>;
     fn subscribe(&mut self, delivery_address: &str) -> Result<(), Self::Error>;
+    /// #237: enable/disable the underlying delivery networking WITHOUT tearing the
+    /// transport down (so an embedded node's MLS engine stays alive for off-node
+    /// transports like BLE). Default no-op for transports that don't support it
+    /// (e.g. the in-process test transport).
+    fn set_active(&mut self, _active: bool) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    /// #292: force an immediate catch-up/refresh of missed inbound (e.g. an embedded
+    /// node's store pull), called on app foreground. Default no-op for transports that
+    /// deliver synchronously (e.g. the in-process test transport).
+    fn catchup_now(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    /// #239: drain envelopes that were buffered instead of published (delivery
+    /// paused) — lets the caller recover e.g. an offline group-create welcome to
+    /// carry it over BLE. Each item is `(delivery_address, wire_bytes)`. Default:
+    /// nothing buffered.
+    fn take_pending_outbound(&mut self) -> Vec<(String, Vec<u8>)> {
+        Vec::new()
+    }
 }
 
 /// Manages key bundle storage for MLS group creation/addition while contacts are

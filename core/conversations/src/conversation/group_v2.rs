@@ -14,7 +14,8 @@ use de_mls::protos::de_mls::messages::v1::{
     AppMessage as AppMessageProto, MemberWelcome, app_message,
 };
 use de_mls::{
-    Conversation, ConversationEvent, MockClock, PeerScoringService, ScoringConfig, WallClock,
+    Conversation, ConversationError, ConversationEvent, MockClock, PeerScoringService,
+    ScoringConfig, WallClock,
     default_score_deltas,
     defaults::{DefaultConsensusPlugin, DefaultPeerScoring, InMemoryPeerScoreStorage},
 };
@@ -64,6 +65,20 @@ impl WallClock for GroupV2Clock {
 /// shared with the MLS credential and the consensus member.
 fn member_id<S: ExternalServices>(service_ctx: &ServiceContext<S>) -> Vec<u8> {
     service_ctx.mls_identity.id().as_str().as_bytes().to_vec()
+}
+
+/// A leave opens a consensus round, and de-mls only accepts a new round while
+/// the conversation is `Working`: mid-round (a vote or commit still in flight)
+/// it answers `ConversationBlocked(<state>)`. That is a retry-later condition,
+/// not a failure of the request, so say so instead of leaking the raw variant.
+fn map_leave_error(err: ConversationError) -> ChatError {
+    match err {
+        ConversationError::ConversationBlocked(state) => ChatError::Generic(format!(
+            "cannot leave right now: the group is mid consensus round (state: {state}); \
+             retry once it returns to Working"
+        )),
+        other => other.into(),
+    }
 }
 
 /// `app_id` for outbound packets / echo-dedup — random per conversation.
@@ -152,6 +167,18 @@ fn fetch_key_packages<S: ExternalServices>(
                 .retrieve(member.as_str())
                 .map_err(ChatError::generic)?
                 .ok_or_else(|| ChatError::generic("No key package"))?;
+            // SECURITY (GHSA-xxgx-7757-3qq6): the fetched key package must be bound to
+            // the requested `member`, else a malicious registry / poisoned card could
+            // seat an attacker leaf under the victim's identity. After the #184 repin
+            // that binding is enforced BEFORE any package reaches here, on BOTH paths:
+            //   • online — `ContactRegistry::retrieve` verifies the package was published
+            //     (Ed25519-signed) by `member`'s device key, rejecting a substitute;
+            //   • offline (#239 card) — `import_contact` runs the same check via
+            //     `verify_keypackage_publication` (491) before caching it.
+            // So every package in `retrieve`'s result is already device-bound; the old
+            // group-layer leaf-key check (needed only against the pre-#184 UNVERIFIED
+            // http registry) is dropped — it also mis-fires here, since a de-mls member
+            // id is the leaf CREDENTIAL, not the signer-key hex.
             let member_id = KeyPackageIn::tls_deserialize(&mut key_package.as_slice())?
                 .validate(service_ctx.mls_provider.crypto(), ProtocolVersion::Mls10)?
                 .leaf_node()
@@ -401,6 +428,24 @@ where
         Ok(self.pending_invites.keys().cloned().collect())
     }
 
+    /// Leave the group: open a `RemoveMember` consensus round targeting OUR OWN
+    /// member id. de-mls models self-removal (`leave_or_update(self_removed)`),
+    /// so the round is the ordinary removal round with us as the target; the
+    /// commit that ejects us lands asynchronously (`wakeup` reports it via
+    /// `leave_requested`), not when this call returns.
+    #[instrument(name = "groupv2.leave", skip_all, fields(user_id = %service_ctx.mls_identity.display_name()))]
+    fn leave(&mut self, service_ctx: &mut ServiceContext<S>) -> Result<(), ChatError> {
+        let me = member_id(service_ctx);
+        let result = self
+            .conversation
+            .remove_member(&service_ctx.mls_provider, &service_ctx.mls_identity, &me)
+            .map_err(map_leave_error);
+        // Flush even on failure, exactly as add_member does: a round that did
+        // open must be published and the wakeup re-armed.
+        let flushed = self.after_op(service_ctx).map(drop);
+        result.and(flushed)
+    }
+
     fn metadata(&self) -> Option<ConvoMetadata> {
         let res = self.conversation.extensions().iter().find_map(|ext| {
             if let Extension::Unknown(ext_type, UnknownExtension(bytes)) = ext
@@ -412,6 +457,11 @@ where
         });
 
         res.map(Into::into)
+    }
+
+    // #433: GroupV2 records no creator (the #349 creator extension is GroupV1-only).
+    fn creator(&self) -> Option<String> {
+        None
     }
 
     // fn conversation_state(&self) -> Result<ConversationState, ChatError> {
@@ -494,7 +544,17 @@ impl GroupV2Convo {
         ConvoOutcome {
             convo_id: self.convo_id.clone(),
             content,
+            extra: Vec::new(),
             members_changed,
+            // #348 TODO: GroupV2 epoch-desync detection is DEFERRED. de-mls
+            // decodes the inbound wrapper internally (private `decode_inbound`)
+            // and drops past/future frames silently; `Conversation` exposes only
+            // `epoch_and_retry()`, with no public way to peek an inbound frame's
+            // MLS epoch BEFORE `process_inbound` consumes it. Replicating the
+            // GroupV1 stall counter here would need a de-mls API to surface the
+            // rejected-frame epoch (or a `DispatchOutcome` future-epoch variant).
+            // GroupV1 is the shipped, must-work path; leave this false for now.
+            epoch_desync: false,
         }
     }
 }

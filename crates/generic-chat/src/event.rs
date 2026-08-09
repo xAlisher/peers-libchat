@@ -42,6 +42,11 @@ pub enum Event {
     ConversationMembersChanged {
         convo_id: Arc<str>,
     },
+    /// #348: the local member is stuck on an old epoch and cannot recover
+    /// in-band; the user should ask to be re-added to the group.
+    ConversationDesynced {
+        convo_id: Arc<str>,
+    },
     InboundError {
         message: String,
     },

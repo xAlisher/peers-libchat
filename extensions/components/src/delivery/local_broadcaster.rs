@@ -90,6 +90,23 @@ impl LocalBroadcaster {
         }
     }
 
+    /// Adversary / test capture: every message ever published to the shared
+    /// broadcast queue, as an honest-but-curious delivery node would observe it on
+    /// the wire — the pair `(content_topic == delivery_address, raw envelope bytes)`.
+    ///
+    /// Deliberately independent of any consumer's `cursor`, `subscriptions`, or the
+    /// self-echo (`outbound_msgs`) filter: a node watching the transport sees ALL
+    /// traffic regardless of who subscribed to what. Used by the graph-hiding
+    /// adversary test to prove the node cannot recover the conversation graph.
+    pub fn all_published(&self) -> Vec<(String, Vec<u8>)> {
+        self.shared
+            .borrow()
+            .messages
+            .iter()
+            .map(|ae| (ae.delivery_address.clone(), ae.data.clone()))
+            .collect()
+    }
+
     fn msg_id(msg: &AddressedEnvelope) -> u64 {
         let mut hasher = DefaultHasher::new();
         msg.data.as_slice().hash(&mut hasher);

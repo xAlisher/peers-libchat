@@ -24,6 +24,16 @@ impl DelegateSigner {
         }
     }
 
+    /// Rehydrate a delegate signer from a persisted signing key (persistent
+    /// per-device identity). Pair with [`Ed25519SigningKey::from_bytes`].
+    pub fn from_signing_key(signing_key: Ed25519SigningKey) -> Self {
+        let verifying_key = signing_key.verifying_key();
+        Self {
+            signing_key,
+            verifying_key,
+        }
+    }
+
     pub fn public_key(&self) -> &Ed25519VerifyingKey {
         &self.verifying_key
     }

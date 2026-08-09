@@ -23,10 +23,26 @@ pub trait EphemeralKeyStore {
     fn remove_ephemeral_key(&mut self, public_key_hex: &str) -> Result<(), StorageError>;
 }
 
+/// Persistence for the MLS provider's own key-value state.
+///
+/// The blob is opaque here: it is whatever the MLS provider's storage
+/// serializes to, saved verbatim so the openmls group state (and the private
+/// key material it references) survives a restart. It holds secrets, so it
+/// belongs in the same encrypted store as the identity — never a plaintext
+/// sidecar file.
+pub trait MlsStateStore {
+    /// Persists the MLS provider's serialized state, replacing any earlier one.
+    fn save_mls_state(&mut self, blob: &[u8]) -> Result<(), StorageError>;
+
+    /// Loads the MLS provider's serialized state, if one was ever saved.
+    fn load_mls_state(&self) -> Result<Option<Vec<u8>>, StorageError>;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConversationKind {
     Unknown(String),
     GroupV1,
+    GroupV2,
 }
 
 impl ConversationKind {
@@ -34,6 +50,7 @@ impl ConversationKind {
         match self {
             Self::Unknown(value) => value.as_str(),
             Self::GroupV1 => "group_v1",
+            Self::GroupV2 => "group_v2",
         }
     }
 }
@@ -42,6 +59,7 @@ impl From<&str> for ConversationKind {
     fn from(value: &str) -> Self {
         match value {
             "group_v1" => Self::GroupV1,
+            "group_v2" => Self::GroupV2,
             other => Self::Unknown(other.to_string()),
         }
     }
@@ -52,6 +70,11 @@ pub struct ConversationMeta {
     pub local_convo_id: String,
     pub remote_convo_id: String,
     pub kind: ConversationKind,
+    /// #339: opaque route_tag for the sealed global-topic path, persisted so the
+    /// `Core` route_index rebuilds at startup WITHOUT loading every MLS group. `None`
+    /// for kinds not on the sealed path (GroupV2) or pre-#339 rows (fall back to
+    /// deriving it from the loaded group).
+    pub route_tag: Option<String>,
 }
 
 pub trait ConversationStore {
@@ -122,7 +145,12 @@ pub trait RatchetStore {
 
 // TODO: (P2) this should be defined in the ConversationType
 
-pub trait ChatStore: IdentityStore + EphemeralKeyStore + ConversationStore + RatchetStore {}
+pub trait ChatStore:
+    IdentityStore + EphemeralKeyStore + ConversationStore + RatchetStore + MlsStateStore
+{
+}
 
-impl<T> ChatStore for T where T: IdentityStore + EphemeralKeyStore + ConversationStore + RatchetStore
-{}
+impl<T> ChatStore for T where
+    T: IdentityStore + EphemeralKeyStore + ConversationStore + RatchetStore + MlsStateStore
+{
+}

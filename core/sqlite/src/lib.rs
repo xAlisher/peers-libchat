@@ -11,7 +11,7 @@ use crypto::{Identity, PrivateKey};
 use rusqlite::{Transaction, params};
 use storage::{
     ConversationKind, ConversationMeta, ConversationStore, EphemeralKeyStore, IdentityStore,
-    RatchetStateRecord, RatchetStore, SkippedKeyRecord, StorageError,
+    MlsStateStore, RatchetStateRecord, RatchetStore, SkippedKeyRecord, StorageError,
 };
 use zeroize::Zeroize;
 
@@ -114,6 +114,40 @@ impl IdentityStore for ChatStorage {
     }
 }
 
+impl MlsStateStore for ChatStorage {
+    /// Saves the MLS provider's serialized state as the single `mls_state` row.
+    ///
+    /// The blob carries MLS private key material, so it lives in this database
+    /// (encrypted under `StorageConfig::Encrypted`) exactly like the identity's
+    /// secret key does — never in a plaintext sidecar.
+    fn save_mls_state(&mut self, blob: &[u8]) -> Result<(), StorageError> {
+        self.db
+            .connection()
+            .execute(
+                "INSERT INTO mls_state (id, state, updated_at)
+                 VALUES (1, ?1, strftime('%s', 'now'))
+                 ON CONFLICT(id) DO UPDATE SET
+                     state = excluded.state,
+                     updated_at = excluded.updated_at",
+                params![blob],
+            )
+            .map_err(map_rusqlite_error)?;
+        Ok(())
+    }
+
+    /// Loads the MLS provider's serialized state, if one was ever saved.
+    fn load_mls_state(&self) -> Result<Option<Vec<u8>>, StorageError> {
+        let mut stmt = self
+            .db
+            .connection()
+            .prepare("SELECT state FROM mls_state WHERE id = 1")
+            .map_err(map_rusqlite_error)?;
+
+        let result = stmt.query_row([], |row| row.get::<_, Vec<u8>>(0));
+        map_optional_row(result)
+    }
+}
+
 impl EphemeralKeyStore for ChatStorage {
     /// Saves an ephemeral key pair to storage.
     fn save_ephemeral_key(
@@ -186,8 +220,8 @@ impl ConversationStore for ChatStorage {
     /// Saves conversation metadata.
     fn save_conversation(&mut self, meta: &ConversationMeta) -> Result<(), StorageError> {
         self.db.connection().execute(
-            "INSERT OR REPLACE INTO conversations (local_convo_id, remote_convo_id, convo_type) VALUES (?1, ?2, ?3)",
-            params![meta.local_convo_id, meta.remote_convo_id, meta.kind.as_str()],
+            "INSERT OR REPLACE INTO conversations (local_convo_id, remote_convo_id, convo_type, route_tag) VALUES (?1, ?2, ?3, ?4)",
+            params![meta.local_convo_id, meta.remote_convo_id, meta.kind.as_str(), meta.route_tag],
         )
         .map_err(map_rusqlite_error)?;
         Ok(())
@@ -202,7 +236,7 @@ impl ConversationStore for ChatStorage {
             .db
             .connection()
             .prepare(
-                "SELECT local_convo_id, remote_convo_id, convo_type FROM conversations WHERE local_convo_id = ?1",
+                "SELECT local_convo_id, remote_convo_id, convo_type, route_tag FROM conversations WHERE local_convo_id = ?1",
             )
             .map_err(map_rusqlite_error)?;
 
@@ -210,10 +244,12 @@ impl ConversationStore for ChatStorage {
             let local_convo_id: String = row.get(0)?;
             let remote_convo_id: String = row.get(1)?;
             let convo_type: String = row.get(2)?;
+            let route_tag: Option<String> = row.get(3)?;
             Ok(ConversationMeta {
                 local_convo_id,
                 remote_convo_id,
                 kind: ConversationKind::from(convo_type.as_str()),
+                route_tag,
             })
         });
 
@@ -237,7 +273,7 @@ impl ConversationStore for ChatStorage {
         let mut stmt = self
             .db
             .connection()
-            .prepare("SELECT local_convo_id, remote_convo_id, convo_type FROM conversations")
+            .prepare("SELECT local_convo_id, remote_convo_id, convo_type, route_tag FROM conversations")
             .map_err(map_rusqlite_error)?;
 
         let records = stmt
@@ -245,10 +281,12 @@ impl ConversationStore for ChatStorage {
                 let local_convo_id: String = row.get(0)?;
                 let remote_convo_id: String = row.get(1)?;
                 let convo_type: String = row.get(2)?;
+                let route_tag: Option<String> = row.get(3)?;
                 Ok(ConversationMeta {
                     local_convo_id,
                     remote_convo_id,
                     kind: ConversationKind::from(convo_type.as_str()),
+                    route_tag,
                 })
             })
             .map_err(map_rusqlite_error)?
@@ -536,10 +574,28 @@ fn blob_to_array<const N: usize>(
 mod tests {
     use storage::{
         ConversationKind, ConversationMeta, ConversationStore, EphemeralKeyStore, IdentityStore,
-        RatchetStore,
+        MlsStateStore, RatchetStore,
     };
 
     use super::*;
+
+    #[test]
+    fn test_mls_state_roundtrip() {
+        let mut storage = ChatStorage::new(StorageConfig::InMemory).unwrap();
+
+        // Initially absent.
+        assert!(storage.load_mls_state().unwrap().is_none());
+
+        storage.save_mls_state(b"blob-one").unwrap();
+        assert_eq!(storage.load_mls_state().unwrap().unwrap(), b"blob-one");
+
+        // Overwrites in place (single row).
+        storage.save_mls_state(b"blob-two-longer").unwrap();
+        assert_eq!(
+            storage.load_mls_state().unwrap().unwrap(),
+            b"blob-two-longer"
+        );
+    }
 
     #[test]
     fn test_identity_roundtrip() {
@@ -593,6 +649,7 @@ mod tests {
                 local_convo_id: "local_1".into(),
                 remote_convo_id: "remote_1".into(),
                 kind: ConversationKind::GroupV1,
+                route_tag: None,
             })
             .unwrap();
         storage
@@ -600,6 +657,7 @@ mod tests {
                 local_convo_id: "local_2".into(),
                 remote_convo_id: "remote_2".into(),
                 kind: ConversationKind::GroupV1,
+                route_tag: Some("deadbeef".into()),
             })
             .unwrap();
 
@@ -613,6 +671,8 @@ mod tests {
         assert_eq!(convos[0].local_convo_id, "local_2");
         assert_eq!(convos[0].remote_convo_id, "remote_2");
         assert_eq!(convos[0].kind.as_str(), "group_v1");
+        // #339: route_tag persists through the sqlite round-trip (incl. NULL/None).
+        assert_eq!(convos[0].route_tag.as_deref(), Some("deadbeef"));
     }
 
     #[test]

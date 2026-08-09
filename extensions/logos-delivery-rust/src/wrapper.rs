@@ -193,6 +193,174 @@ impl LogosNodeCtx {
         result
     }
 
+    /// Create (or restore) an SDS reliable channel. Returns the channel id.
+    ///
+    /// `sender_id` must be non-empty — an empty id disables the node's SDS repair
+    /// participation upstream. Uses the same one-shot heap-boxed callback pattern
+    /// as [`Self::subscribe`]; `createReliableChannel` resolves synchronously
+    /// upstream but the trampoline path handles both sync and async completion.
+    pub fn channel_create(
+        &self,
+        channel_id: &str,
+        content_topic: &str,
+        sender_id: &str,
+    ) -> Result<String, String> {
+        let channel_cstr = CString::new(channel_id).map_err(|e| e.to_string())?;
+        let topic_cstr = CString::new(content_topic).map_err(|e| e.to_string())?;
+        let sender_cstr = CString::new(sender_id).map_err(|e| e.to_string())?;
+
+        let (tx, rx) = mpsc::sync_channel::<Result<String, String>>(1);
+        let closure = move |ret: i32, data: &str| {
+            let _ = tx.send(if ret == RET_OK {
+                Ok(data.to_string())
+            } else {
+                Err(data.to_string())
+            });
+        };
+        let raw = Box::into_raw(Box::new(closure));
+        let cb = get_trampoline(unsafe { &*raw });
+
+        let ret = unsafe {
+            ffi::logosdelivery_channel_create(
+                self.ctx,
+                cb,
+                raw as *const c_void,
+                channel_cstr.as_ptr(),
+                topic_cstr.as_ptr(),
+                sender_cstr.as_ptr(),
+            )
+        };
+
+        if ret != RET_OK {
+            drop(unsafe { Box::from_raw(raw) });
+            return Err(format!("logosdelivery_channel_create returned {ret}"));
+        }
+        let result = rx
+            .recv()
+            .unwrap_or(Err("callback channel disconnected".into()));
+        drop(unsafe { Box::from_raw(raw) });
+        result
+    }
+
+    /// Send on a reliable channel. `message_json`: `{"payload":"<base64>","ephemeral":bool}`.
+    /// Returns the request id on success.
+    pub fn channel_send(&self, channel_id: &str, message_json: &str) -> Result<String, String> {
+        let channel_cstr = CString::new(channel_id).map_err(|e| e.to_string())?;
+        let msg_cstr = CString::new(message_json).map_err(|e| e.to_string())?;
+
+        let (tx, rx) = mpsc::sync_channel::<Result<String, String>>(1);
+        let closure = move |ret: i32, data: &str| {
+            let _ = tx.send(if ret == RET_OK {
+                Ok(data.to_string())
+            } else {
+                Err(data.to_string())
+            });
+        };
+        let raw = Box::into_raw(Box::new(closure));
+        let cb = get_trampoline(unsafe { &*raw });
+
+        let ret = unsafe {
+            ffi::logosdelivery_channel_send(
+                self.ctx,
+                cb,
+                raw as *const c_void,
+                channel_cstr.as_ptr(),
+                msg_cstr.as_ptr(),
+            )
+        };
+
+        if ret != RET_OK {
+            drop(unsafe { Box::from_raw(raw) });
+            return Err(format!("logosdelivery_channel_send returned {ret}"));
+        }
+        let result = rx
+            .recv()
+            .unwrap_or(Err("callback channel disconnected".into()));
+        drop(unsafe { Box::from_raw(raw) });
+        result
+    }
+
+    /// Close a reliable channel.
+    pub fn channel_close(&self, channel_id: &str) -> Result<(), String> {
+        let channel_cstr = CString::new(channel_id).map_err(|e| e.to_string())?;
+
+        let (tx, rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let closure = move |ret: i32, data: &str| {
+            let _ = tx.send(if ret == RET_OK {
+                Ok(())
+            } else {
+                Err(data.to_string())
+            });
+        };
+        let raw = Box::into_raw(Box::new(closure));
+        let cb = get_trampoline(unsafe { &*raw });
+
+        let ret = unsafe {
+            ffi::logosdelivery_channel_close(
+                self.ctx,
+                cb,
+                raw as *const c_void,
+                channel_cstr.as_ptr(),
+            )
+        };
+
+        if ret != RET_OK {
+            drop(unsafe { Box::from_raw(raw) });
+            return Err(format!("logosdelivery_channel_close returned {ret}"));
+        }
+        let result = rx
+            .recv()
+            .unwrap_or(Err("callback channel disconnected".into()));
+        drop(unsafe { Box::from_raw(raw) });
+        result
+    }
+
+    /// Query the historical message store on `peer_addr`. `json_query` is a
+    /// camelCase nwaku store query (see [`super::sys::waku_store_query`]). Returns
+    /// the raw response JSON (`{"statusCode":200,"messages":[...]}`) on success.
+    /// Blocks until the store peer answers or `timeout_ms` elapses.
+    pub fn store_query(
+        &self,
+        json_query: &str,
+        peer_addr: &str,
+        timeout_ms: i32,
+    ) -> Result<String, String> {
+        let query_cstr = CString::new(json_query).map_err(|e| e.to_string())?;
+        let peer_cstr = CString::new(peer_addr).map_err(|e| e.to_string())?;
+
+        let (tx, rx) = mpsc::sync_channel::<Result<String, String>>(1);
+        let closure = move |ret: i32, data: &str| {
+            let _ = tx.send(if ret == RET_OK {
+                Ok(data.to_string())
+            } else {
+                Err(data.to_string())
+            });
+        };
+        let raw = Box::into_raw(Box::new(closure));
+        let cb = get_trampoline(unsafe { &*raw });
+
+        let ret = unsafe {
+            ffi::waku_store_query(
+                self.ctx,
+                cb,
+                raw as *const c_void,
+                query_cstr.as_ptr(),
+                peer_cstr.as_ptr(),
+                timeout_ms,
+            )
+        };
+
+        if ret != RET_OK {
+            drop(unsafe { Box::from_raw(raw) });
+            return Err(format!("waku_store_query returned {ret}"));
+        }
+        let result = rx
+            .recv()
+            .unwrap_or(Err("callback channel disconnected".into()));
+        drop(unsafe { Box::from_raw(raw) });
+        result
+    }
+
     /// Stores the event callback inside the node so it is dropped *after*
     /// stop+destroy in Drop, keeping the pointer valid for the node's lifetime.
     pub fn set_event_callback<C>(&mut self, closure: C)

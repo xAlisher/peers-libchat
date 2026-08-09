@@ -17,6 +17,7 @@ members = [
     "extensions/components",
     "extensions/embedded-logos-delivery",
     "extensions/logos-delivery-rust",
+    "extensions/liblogoschat-android",
 ]
 
 default-members = [

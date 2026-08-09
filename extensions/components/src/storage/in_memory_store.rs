@@ -6,19 +6,33 @@ use storage::{
     ConversationStore,
     EphemeralKeyStore,
     IdentityStore,
+    MlsStateStore,
     RatchetStore,
 };
 
 /// An Test focused StorageService which holds data in a hashmap
 pub struct MemStore {
     convos: HashMap<String, ConversationMeta>,
+    mls_state: Option<Vec<u8>>,
 }
 
 impl MemStore {
     pub fn new() -> Self {
         Self {
             convos: HashMap::new(),
+            mls_state: None,
         }
+    }
+}
+
+impl MlsStateStore for MemStore {
+    fn save_mls_state(&mut self, blob: &[u8]) -> Result<(), storage::StorageError> {
+        self.mls_state = Some(blob.to_vec());
+        Ok(())
+    }
+
+    fn load_mls_state(&self) -> Result<Option<Vec<u8>>, storage::StorageError> {
+        Ok(self.mls_state.clone())
     }
 }
 

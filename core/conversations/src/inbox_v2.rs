@@ -11,7 +11,9 @@ use tracing::info;
 use tracing::instrument;
 
 pub use identity::MlsIdentityProvider;
-pub(crate) use mls_provider::MlsEphemeralPqProvider;
+pub(crate) use mls_provider::{
+    MlsEphemeralPqProvider, deserialize_storage, serialize_storage,
+};
 
 use crate::ChatError;
 use crate::DeliveryService;
@@ -20,14 +22,23 @@ use crate::conversation::GroupConvo;
 use crate::conversation::GroupV1Convo;
 use crate::conversation::GroupV2Convo;
 use crate::conversation::Identified as _;
-use crate::conversation::mls_extensions::GROUP_METADATA_EXTENSION_TYPE;
+use crate::conversation::mls_extensions::{
+    GROUP_METADATA_EXTENSION_TYPE, GROUP_SECRET_EXTENSION_TYPE,
+};
 use crate::outcomes::ConversationClass;
 use crate::service_context::{ExternalServices, ServiceContext};
 use crate::utils::{blake2b_hex, hash_size};
 use crate::{AddressedEnvelope, IdentId, IdentIdRef, IdentityProvider};
 
+// #427 repin: upstream #193 flipped this default to MLS_256_XWING (post-quantum). The
+// fork DEFERS that flip: the provider advertises only this one suite (see the
+// `.ciphersuites(vec![CIPHER_SUITE])` capability below), so switching to XWING would drop
+// support for the MLS_128 groups deployed clients already hold — breaking existing
+// conversations on update, not just gating new ones (a data-continuity hazard beyond the
+// accepted flag-day). Keep MLS_128 for wire + storage compat with <=0.9.8; adopt XWING
+// later as a proper dual-suite migration (carry both during a window, then cut over).
 pub(crate) const CIPHER_SUITE: Ciphersuite =
-    Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+    Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
 
 // Define unique Identifiers derivations used in InboxV2
 fn delivery_address_for(ident_id: IdentIdRef) -> String {
@@ -120,9 +131,13 @@ impl InboxV2 {
         conversation_id_for(&self.ident_id)
     }
 
-    /// The convo built from an invite, paired with the display class its invite
-    /// type implies: `InviteType::GroupV1` carries the pairwise DirectV1 welcome,
-    /// so it is `Private`; `InviteType::GroupV2` is a real group.
+    /// The convo built from an invite, paired with its display class.
+    /// `InviteType::GroupV1` now carries BOTH the pairwise DirectV1 welcome AND
+    /// real GroupV1 groups (#103). They are distinguished by the group-metadata
+    /// extension: a real group created via `create_group_convo_v1` carries a
+    /// `ConvoMetaInfo` group-context extension (name/desc), the DirectV1 1-1
+    /// delegate does not — so `read_metadata().is_some()` ⇒ `Group`, else
+    /// `Private`. `InviteType::GroupV2` is always a real group.
     #[instrument(name = "inboxV2.handle_frame", skip_all, fields(user_id = %service_ctx.mls_identity.display_name()))]
     pub fn handle_frame<S: ExternalServices>(
         &self,
@@ -143,7 +158,12 @@ impl InboxV2 {
         match payload {
             InviteType::GroupV1(inv) => {
                 let convo = self.handle_heavy_invite(service_ctx, inv)?;
-                Ok(Some((Box::new(convo), ConversationClass::Private)))
+                let class = if convo.read_metadata().is_some() {
+                    ConversationClass::Group
+                } else {
+                    ConversationClass::Private
+                };
+                Ok(Some((Box::new(convo), class)))
             }
             InviteType::GroupV2(welcome_bytes) => {
                 info!("Process WelcomeMessage");
@@ -166,6 +186,9 @@ impl InboxV2 {
             local_convo_id: convo.id().to_string(),
             remote_convo_id: "0".into(),
             kind: ConversationKind::GroupV1,
+            // #339: persist the joined convo's route_tag so a restart rebuilds the
+            // index without loading its MLS group.
+            route_tag: convo.graph_route_tag(),
         };
         cx.store.save_conversation(&meta)?;
         // TODO: (P1) Persist state
@@ -208,6 +231,10 @@ impl InboxV2 {
                 ExtensionType::ApplicationId,
                 ExtensionType::LastResort,
                 ExtensionType::Unknown(GROUP_METADATA_EXTENSION_TYPE),
+                // #graph-hiding Phase 1b: advertise support for the per-conversation
+                // graph-secret group-context extension, else a group requiring it
+                // rejects the add ("capabilities of the add proposal are insufficient").
+                ExtensionType::Unknown(GROUP_SECRET_EXTENSION_TYPE),
             ])
             .build();
         let a = KeyPackage::builder()

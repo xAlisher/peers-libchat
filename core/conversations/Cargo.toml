@@ -15,8 +15,17 @@ shared-traits = { workspace = true }
 storage = { workspace = true }
 
 # External dependencies (sorted)
-alloy = "2.0"
+# Pared from default-features to just signer-local: conversations only uses
+# alloy::signers::local::PrivateKeySigner (group_v2.rs). Default features drag
+# in the full provider stack (tokio/hyper/reqwest-0.13) — a huge cross-compile
+# surface we don't need. See docs/build-fork-tree.md.
+alloy = { version = "2.0", default-features = false, features = ["signer-local"] }
 base64 = "0.22"
+# #graph-hiding Phase 1: outer-encrypt the sealed envelope so the delivery node
+# cannot read the MLS framing (group_id/epoch). Already resolved in the lockfile.
+chacha20poly1305 = "0.10"
+# repin: take upstream's workspace chat-proto (carries the #184 store submission
+# types) and the newer de-mls pin (#142); drop the fork's older per-crate pins.
 chat-proto = { workspace = true }
 de-mls = { git = "https://github.com/vacp2p/de-mls", rev = "5cfce1b97305363466c0e68668fcd85cad4b8996" }
 double-ratchets = { path = "../double-ratchets" }

@@ -1,6 +1,9 @@
 mod logos;
 
-pub use logos::{LogosChatClient, LogosConfig, REGISTRY_ENDPOINT, open, open_with_transport};
+pub use logos::{
+    LogosChatClient, LogosConfig, REGISTRY_ENDPOINT, generate_identity, open, open_persistent,
+    open_with_transport,
+};
 // Facade re-exports so callers need no direct dependency on the transport
 // crate.
 pub use embedded_logos_delivery::{

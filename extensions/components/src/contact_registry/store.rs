@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::fmt::{self, Debug};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -57,6 +59,19 @@ pub struct ContactRegistry<D> {
     http: reqwest::blocking::Client,
     delivery: D,
     publish_mode: RegistryPublishMode,
+    // #239 offline-contact-card cache. `retrieve`/`fetch` consult these before the
+    // store's HTTP query API, so an out-of-band contact card lets an offline group
+    // create/add find a peer's keypackage + device set without the network. `register`
+    // and `publish` snapshot our own so `export_contact` can hand them to a peer.
+    local_keypackages: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    local_accounts: Arc<Mutex<HashMap<String, DeviceSet>>>,
+    // GHSA-xxgx-7757-3qq6 Layer 1b (491): our own signed key-package publication
+    // (device_id, kp_payload, kp_sig) captured as `register` runs — kp_payload is
+    // the exact bytes the device signed (the key package is recoverable from it),
+    // kp_sig proves this device published it. A peer's `import_contact` verifies it
+    // so an offline card binds the key package to the device, not trusts it blindly.
+    my_keypackage_pub: Arc<Mutex<Option<(String, Vec<u8>, Vec<u8>)>>>,
+    my_bundle: Arc<Mutex<Option<SignedDeviceBundle>>>,
 }
 
 impl<D: Debug> Debug for ContactRegistry<D> {
@@ -104,7 +119,92 @@ impl<D> ContactRegistry<D> {
             http,
             delivery,
             publish_mode,
+            local_keypackages: Arc::new(Mutex::new(HashMap::new())),
+            local_accounts: Arc::new(Mutex::new(HashMap::new())),
+            my_keypackage_pub: Arc::new(Mutex::new(None)),
+            my_bundle: Arc::new(Mutex::new(None)),
         }
+    }
+
+    // #239: seed a peer's key package locally (device_id hex -> raw key package
+    // bytes, the same wire form `retrieve` returns) so an offline group create can
+    // find it without querying the store.
+    pub fn inject_key_package(&self, device_id: &str, key_package: Vec<u8>) {
+        self.local_keypackages
+            .lock()
+            .unwrap()
+            .insert(device_id.to_lowercase(), key_package);
+    }
+
+    // #239: seed a peer's verified account device-set locally (account_pub hex ->
+    // DeviceSet) so `fetch` answers offline.
+    pub fn inject_account(&self, account_pub_hex: &str, set: DeviceSet) {
+        self.local_accounts
+            .lock()
+            .unwrap()
+            .insert(account_pub_hex.to_lowercase(), set);
+    }
+
+    /// #239: our own last-published account device bundle, snapshotted by `publish`.
+    pub fn my_bundle(&self) -> Option<SignedDeviceBundle> {
+        self.my_bundle.lock().unwrap().clone()
+    }
+
+    /// #239: export our contact card `(account_hex, device_id, kp_payload, kp_sig,
+    /// bundle_payload, bundle_signature)` so a peer can seed us offline. `None`
+    /// until both `register` and `publish` have run. `kp_payload` is the signed
+    /// key-package publication (the raw key package is recoverable from it) and
+    /// `kp_sig` proves this device published it (verified on import — 491).
+    pub fn export_contact(&self) -> Option<(String, String, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> {
+        let (device_id, kp_payload, kp_sig) = self.my_keypackage_pub.lock().unwrap().clone()?;
+        let bundle = self.my_bundle.lock().unwrap().clone()?;
+        let account_hex = hex::encode(bundle.account_pub.as_ref());
+        Some((
+            account_hex,
+            device_id,
+            kp_payload,
+            kp_sig,
+            bundle.payload.clone(),
+            bundle.signature.as_ref().to_vec(),
+        ))
+    }
+
+    /// #239: verify + seed a peer's contact card so an offline group create can add
+    /// them. The bundle is verified under `account_hex` (binds account -> devices),
+    /// and the key-package publication is verified under `device_id`
+    /// (GHSA-xxgx-7757-3qq6 Layer 1b, 491) — exactly like a directory fetch +
+    /// store retrieve would.
+    pub fn import_contact(
+        &self,
+        account_hex: &str,
+        device_id: &str,
+        kp_payload: Vec<u8>,
+        kp_sig: Vec<u8>,
+        bundle_payload: Vec<u8>,
+        bundle_sig: Vec<u8>,
+    ) -> Result<(), String> {
+        let account_bytes: [u8; 32] = hex::decode(account_hex)
+            .map_err(|e| e.to_string())?
+            .try_into()
+            .map_err(|_| "account not 32 bytes".to_string())?;
+        let account_pub = Ed25519VerifyingKey::from_bytes(&account_bytes)
+            .map_err(|_| "bad account key".to_string())?;
+        let sig_arr: [u8; 64] = bundle_sig
+            .try_into()
+            .map_err(|_| "bundle signature not 64 bytes".to_string())?;
+        let bundle = SignedDeviceBundle {
+            account_pub,
+            payload: bundle_payload,
+            signature: Ed25519Signature::from(sig_arr),
+        };
+        let set = verify_bundle(&bundle.account_pub, &bundle).map_err(|e| e.to_string())?;
+        // GHSA-xxgx-7757-3qq6 Layer 1b: bind the key package to `device_id`, so a
+        // malicious/poisoned card cannot seat an attacker key package under the
+        // victim's device. The raw key package is recovered from the verified payload.
+        let key_package = verify_keypackage_publication(&set, device_id, &kp_payload, &kp_sig)?;
+        self.inject_account(account_hex, set);
+        self.inject_key_package(device_id, key_package);
+        Ok(())
     }
 }
 
@@ -188,6 +288,14 @@ impl<D: DeliveryService> RegistrationService for ContactRegistry<D> {
         let payload = encode_payload(timestamp_ms, &key_bundle);
         let signature = identity.sign(&payload);
         let device_id = identity.public_key().as_ref();
+        // #239 + 491: snapshot our own SIGNED key-package publication so
+        // `export_contact` can share a card that binds the key package to this
+        // device (payload = the signed bytes, sig = this device's signature).
+        *self.my_keypackage_pub.lock().unwrap() = Some((
+            hex::encode(device_id),
+            payload.clone(),
+            signature.as_ref().to_vec(),
+        ));
 
         match self.publish_mode {
             RegistryPublishMode::Http => self.http_post(
@@ -210,6 +318,16 @@ impl<D: DeliveryService> RegistrationService for ContactRegistry<D> {
     }
 
     fn retrieve(&self, device_id: &str) -> Result<Option<Vec<u8>>, Self::Error> {
+        // #239: an out-of-band contact card seeds the keypackage here, so an offline
+        // create/add resolves it without querying the store.
+        if let Some(kp) = self
+            .local_keypackages
+            .lock()
+            .unwrap()
+            .get(&device_id.to_lowercase())
+        {
+            return Ok(Some(kp.clone()));
+        }
         let url = format!("{}/v0/keypackage/{}", self.base_url, device_id);
         let Some(FetchedBundle { payload, signature }) = self.http_fetch(&url)? else {
             return Ok(None);
@@ -238,6 +356,8 @@ impl<D: DeliveryService> AccountDirectory for ContactRegistry<D> {
     type Error = ContactRegistryError;
 
     fn publish(&mut self, bundle: &SignedDeviceBundle) -> Result<(), Self::Error> {
+        // #239: snapshot our own device bundle so `export_contact` can share it.
+        *self.my_bundle.lock().unwrap() = Some(bundle.clone());
         // The bundle is already signed; both wires carry its exact bytes.
         match self.publish_mode {
             RegistryPublishMode::Http => self.http_post(
@@ -260,11 +380,12 @@ impl<D: DeliveryService> AccountDirectory for ContactRegistry<D> {
     }
 
     fn fetch(&self, account: &Ed25519VerifyingKey) -> Result<Option<DeviceSet>, Self::Error> {
-        let url = format!(
-            "{}/v0/account/{}",
-            self.base_url,
-            hex::encode(account.as_ref())
-        );
+        // #239: a verified imported contact card answers here offline.
+        let acct_hex = hex::encode(account.as_ref());
+        if let Some(set) = self.local_accounts.lock().unwrap().get(&acct_hex.to_lowercase()) {
+            return Ok(Some(set.clone()));
+        }
+        let url = format!("{}/v0/account/{}", self.base_url, acct_hex);
         let Some(FetchedBundle { payload, signature }) = self.http_fetch(&url)? else {
             return Ok(None);
         };
@@ -331,7 +452,7 @@ struct FetchedBundle {
 /// byte string parse exactly one way — no delimiter, no ambiguity, even though
 /// `key_package` is arbitrary bytes. The device verifying key is carried
 /// alongside as `device_id`, not embedded here.
-fn encode_payload(timestamp_ms: u64, key_package: &[u8]) -> Vec<u8> {
+pub(crate) fn encode_payload(timestamp_ms: u64, key_package: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + key_package.len());
     out.extend_from_slice(&timestamp_ms.to_le_bytes());
     out.extend_from_slice(key_package);
@@ -340,12 +461,48 @@ fn encode_payload(timestamp_ms: u64, key_package: &[u8]) -> Vec<u8> {
 
 /// Inverse of [`encode_payload`]. Returns `None` if the payload is shorter than
 /// the fixed header (`8`).
-fn decode_payload(payload: &[u8]) -> Option<(u64, &[u8])> {
+pub(crate) fn decode_payload(payload: &[u8]) -> Option<(u64, &[u8])> {
     if payload.len() < 8 {
         return None;
     }
     let timestamp_ms = u64::from_le_bytes(payload[..8].try_into().ok()?);
     Some((timestamp_ms, &payload[8..]))
+}
+
+/// GHSA-xxgx-7757-3qq6 Layer 1b (491): verify a key-package publication carried in
+/// an offline contact card. `device_id` must be in the account's verified device set,
+/// and `kp_sig` must be `device_id`'s Ed25519 signature over `kp_payload`. Returns the
+/// raw key package (recovered from the verified payload) on success. Mirrors the check
+/// `ContactRegistry::retrieve` runs on a network fetch, so the offline path is bound
+/// exactly as tightly as the online one.
+pub(crate) fn verify_keypackage_publication(
+    set: &DeviceSet,
+    device_id: &str,
+    kp_payload: &[u8],
+    kp_sig: &[u8],
+) -> Result<Vec<u8>, String> {
+    if !set
+        .devices
+        .iter()
+        .any(|d| d.eq_ignore_ascii_case(device_id))
+    {
+        return Err(format!("device {device_id} not in account's device set"));
+    }
+    let dev_bytes: [u8; 32] = hex::decode(device_id)
+        .map_err(|e| e.to_string())?
+        .try_into()
+        .map_err(|_| "device_id not a 32-byte key".to_string())?;
+    let dev_key = Ed25519VerifyingKey::from_bytes(&dev_bytes)
+        .map_err(|_| "device_id not a valid ed25519 key".to_string())?;
+    let sig_arr: [u8; 64] = kp_sig
+        .try_into()
+        .map_err(|_| "kp signature not 64 bytes".to_string())?;
+    dev_key
+        .verify(kp_payload, &Ed25519Signature::from(sig_arr))
+        .map_err(|_| "key package signature invalid".to_string())?;
+    let (_ts, key_package) =
+        decode_payload(kp_payload).ok_or_else(|| "short kp payload".to_string())?;
+    Ok(key_package.to_vec())
 }
 
 /// Retry budget for the registry's transient, load-induced 5xx/429 responses.

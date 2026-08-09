@@ -6,8 +6,8 @@ use components::{ThreadedWakeupService, WakeupEvent};
 use crossbeam_channel::{Receiver, Sender, select};
 use crypto::Ed25519VerifyingKey;
 use libchat::{
-    ConversationId, ConvoMetadata, ConvoOutcome, Core, DeliveryService, GroupV2Config, IdentId,
-    IdentIdRef, InboxOutcome, PayloadOutcome, RegistrationService,
+    AddressedEnvelope, ConversationId, ConvoMetadata, ConvoOutcome, Core, DeliveryService,
+    GroupV2Config, IdentId, IdentIdRef, InboxOutcome, PayloadOutcome, RegistrationService,
 };
 use logos_account::{AccountDirectory, resolve_device_ids};
 use parking_lot::Mutex;
@@ -98,6 +98,10 @@ where
     shutdown: Option<Sender<()>>,
     worker: Option<JoinHandle<()>>,
     address: String,
+    /// #235: push raw ciphertext that arrived over a NON-node transport (e.g. BLE)
+    /// into the worker so it's processed + emits events on the same path as a node
+    /// message. Fed by `ingest_ciphertext`.
+    ingest_tx: Sender<Vec<u8>>,
 }
 
 // -- GenericChatClient
@@ -121,10 +125,20 @@ where
         let wakeup_service = ThreadedWakeupService::new(wakeup_tx);
         let directory = reg.clone();
         let ident = DelegateIdentity::new(ident, &account);
-        let mut core = Core::new_with_name(ident, transport, reg, wakeup_service, storage)?;
+        // The persistent constructor: it restores the installation identity from
+        // the store (creating and saving one only on a first run), where
+        // `Core::new_with_name` — the testing constructor — always mints a fresh
+        // one. `assemble` also rehydrates the MLS provider's state from the
+        // store, so conversations from an earlier session stay loadable.
+        let mut core = Core::new_from_store(ident, transport, reg, wakeup_service, storage)?;
         if let Some(config) = group_v2 {
             core.set_group_v2_config(config);
         }
+        // `new_from_store` does not register, so do it here to keep the
+        // published key package fresh on every open (the registry keeps the
+        // most recent submissions). `register_keypackage` checkpoints the MLS
+        // state itself, so the new key package's private init key is persisted.
+        core.register_keypackage()?;
         Ok(Self::spawn(core, directory, account, inbound, wakeup_rx))
     }
 
@@ -138,6 +152,9 @@ where
         let core = Arc::new(Mutex::new(core));
         let (event_tx, event_rx) = crossbeam_channel::unbounded();
         let (shutdown_tx, shutdown_rx) = crossbeam_channel::bounded::<()>(0);
+        // #235: off-node ciphertext (BLE) injected here is drained by the worker
+        // exactly like transport inbound.
+        let (ingest_tx, ingest_rx) = crossbeam_channel::unbounded::<Vec<u8>>();
 
         let worker = thread::spawn({
             let core = Arc::clone(&core);
@@ -147,6 +164,7 @@ where
                     core,
                     directory,
                     inbound,
+                    ingest_rx,
                     wakeup_events,
                     shutdown_rx,
                     event_tx,
@@ -161,6 +179,7 @@ where
                 shutdown: Some(shutdown_tx),
                 worker: Some(worker),
                 address,
+                ingest_tx,
             },
             event_rx,
         )
@@ -174,6 +193,43 @@ where
     /// Returns the installation name (identity label) of this client.
     pub fn installation_name(&self) -> String {
         self.core.lock().installation_name().to_string()
+    }
+
+    /// #237: pause/resume the delivery transport's networking without dropping the
+    /// client. The MLS engine (encrypt/decrypt, incl. off-node BLE via
+    /// `encrypt_for_convo`/`ingest_ciphertext`) stays available while Waku is
+    /// paused, so "Logos off" can still message over the BLE mesh.
+    pub fn set_delivery_active(&mut self, active: bool) -> Result<(), ClientError> {
+        self.core
+            .lock()
+            .ds()
+            .set_active(active)
+            .map_err(|e| ClientError::Transport(e.to_string()))
+    }
+
+    /// #292: force an immediate store catch-up on all active topics (call on app
+    /// foreground so messages/reactions that arrived while the node was frozen surface
+    /// at once, not on the next periodic pull). Best-effort; no-op while paused.
+    pub fn catchup_now(&mut self) -> Result<(), ClientError> {
+        self.core
+            .lock()
+            .ds()
+            .catchup_now()
+            .map_err(|e| ClientError::Transport(e.to_string()))
+    }
+
+    /// #239: access the registration/directory service (e.g. to export our own
+    /// contact card or seed a peer's, for a BLE-only conversation bootstrap).
+    pub fn directory(&self) -> &R {
+        &self.directory
+    }
+
+    /// #239: drain outbound envelopes the delivery buffered while paused — used to
+    /// recover the welcome produced by an offline `create_direct_conversation` so
+    /// it can be carried to the new peer over BLE. Each item is
+    /// `(delivery_address, wire_bytes)`.
+    pub fn take_pending_outbound(&mut self) -> Vec<(String, Vec<u8>)> {
+        self.core.lock().ds().take_pending_outbound()
     }
 
     // Creates a conversation between two Accounts.
@@ -205,9 +261,12 @@ where
         let signers = self.signers_from_accounts(accounts)?;
         let signer_refs: Vec<IdentIdRef> = signers.iter().collect();
 
+        // #103: create groups as GroupV1 so they survive a node restart (GroupV2
+        // has no reload path yet — see core.rs / #187). Name+desc ride an MLS
+        // group-context extension, same as GroupV2 carried them.
         self.core
             .lock()
-            .create_group_convo_v2(&signer_refs, &metadata.name, &metadata.desc)
+            .create_group_convo_v1(&signer_refs, &metadata.name, &metadata.desc)
             .map_err(Into::into)
     }
 
@@ -227,6 +286,60 @@ where
             .lock()
             .group_add_member(convo_id, &signer_refs)
             .map_err(Into::into)
+    }
+
+    /// #349: remove other accounts' devices from a group (creator-gated at the
+    /// app layer). Resolves each account to its signer (installation) ids and
+    /// removes every matching MLS leaf in one epoch-advancing commit. Mirrors
+    /// [`Self::add_group_members`].
+    pub fn remove_group_member(
+        &mut self,
+        convo_id: &str,
+        accounts: &[AccountAddressRef],
+    ) -> Result<(), ClientError> {
+        // A GroupV1 leaf carries a serialized DelegateCredential — NOT the account
+        // address or the signer id (that mismatch was the bug the on-device test caught).
+        // Resolve each target account to its actual leaf credential(s) the same way
+        // `group_members` maps a leaf → account (via the directory), then remove by the
+        // credential bytes the leaf actually holds.
+        let matches = |id: &str| accounts.iter().any(|a| id.eq_ignore_ascii_case(a));
+        let credentials = self.core.lock().group_members(convo_id)?;
+        let wanted: Vec<Vec<u8>> = credentials
+            .into_iter()
+            .filter(|cred| {
+                roster_member(&self.directory, cred).is_some_and(|m| {
+                    m.account
+                        .as_ref()
+                        .is_some_and(|acc| matches(acc.as_str()))
+                        || matches(m.local_identity.as_str())
+                })
+            })
+            .collect();
+        if wanted.is_empty() {
+            return Err(libchat::ChatError::Protocol(
+                "remove_group_member: no group member matched the given account(s)".into(),
+            )
+            .into());
+        }
+
+        self.core
+            .lock()
+            .group_remove_member(convo_id, &wanted)
+            .map_err(Into::into)
+    }
+
+    /// Leave a group conversation: stage the removal of THIS client from the
+    /// group's roster. Like [`Self::add_group_members`] the removal runs as a
+    /// consensus round — it is merged by the group's next commit, not when this
+    /// call returns.
+    ///
+    /// Two honest constraints:
+    /// * the round only opens while the conversation is `Working`; mid-round the
+    ///   call fails with a retry-later error;
+    /// * a GroupV2 created or joined in a PREVIOUS session cannot be rebuilt
+    ///   from storage, so it cannot be left — the call reports that explicitly.
+    pub fn leave_group(&mut self, convo_id: &str) -> Result<(), ClientError> {
+        self.core.lock().group_leave(convo_id).map_err(Into::into)
     }
 
     /// The conversation's roster, one [`GroupMember`] per account (self
@@ -268,6 +381,26 @@ where
             .map_err(Into::into)
     }
 
+    /// #433: the group's recorded creator as its address hex, or `None` when no
+    /// creator is recorded (pre-#349 group, GroupV2, or a direct convo). Lets a
+    /// non-creator member address the actual creator (e.g. to ping them to re-create
+    /// a dead group) instead of guessing at the roster.
+    pub fn group_creator(&self, convo_id: &str) -> Result<Option<String>, ClientError> {
+        self.core
+            .lock()
+            .convo_creator(convo_id)
+            .map_err(Into::into)
+    }
+
+    /// Checkpoint the MLS state into the encrypted store.
+    ///
+    /// Every conversation operation already checkpoints, so this is only needed
+    /// when an embedder wants an explicit flush — e.g. an Android app about to
+    /// be killed in the background.
+    pub fn persist_mls_state(&mut self) -> Result<(), ClientError> {
+        self.core.lock().persist_mls_state().map_err(Into::into)
+    }
+
     /// List all conversation IDs known to this client.
     pub fn list_conversations(&self) -> Result<Vec<ConversationId>, ClientError> {
         self.core.lock().list_conversations().map_err(Into::into)
@@ -280,6 +413,31 @@ where
             .lock()
             .send_content(convo_id, content)
             .map_err(Into::into)
+    }
+
+    /// #235: encrypt `content` for `convo_id` and return the outbound envelope
+    /// (delivery address + wire bytes) WITHOUT publishing, so the caller can
+    /// carry it over a non-node transport (e.g. BLE). Advances FS/causal state
+    /// once — do NOT also `send_message` the same content (that re-encrypts).
+    /// Only 1:1 / GroupV1 conversations support it.
+    pub fn encrypt_for_convo(
+        &mut self,
+        convo_id: &str,
+        content: &[u8],
+    ) -> Result<AddressedEnvelope, ClientError> {
+        self.core
+            .lock()
+            .encrypt_for_convo(convo_id, content)
+            .map_err(Into::into)
+    }
+
+    /// #235: hand raw inbound ciphertext that arrived over a non-node transport
+    /// (e.g. BLE) to the worker; it is decoded, decrypted, de-duped and emits the
+    /// same events as a node message. Non-blocking; returns once queued.
+    pub fn ingest_ciphertext(&self, bytes: Vec<u8>) -> Result<(), ClientError> {
+        self.ingest_tx
+            .send(bytes)
+            .map_err(|e| ClientError::Transport(e.to_string()))
     }
 
     /// Resolve an account address to the signer (device) ids its published
@@ -332,6 +490,7 @@ fn worker_loop<T, R, S: ChatStore + 'static>(
     core: Arc<Mutex<ClientCore<T, R, S>>>,
     directory: R,
     inbound: Receiver<Vec<u8>>,
+    ingest: Receiver<Vec<u8>>,
     wakeup_events: Receiver<WakeupEvent>,
     shutdown: Receiver<()>,
     event_tx: Sender<Event>,
@@ -339,28 +498,46 @@ fn worker_loop<T, R, S: ChatStore + 'static>(
     T: DeliveryService + Send + 'static,
     R: RegistrationService + AccountDirectory + Send + 'static,
 {
+    // #235: process a raw inbound frame (from the node transport OR an off-node
+    // transport via `ingest`) identically — decode/decrypt, emit events. Returns
+    // false when the application dropped the event receiver (stop the loop).
+    let process = |bytes: &[u8]| -> bool {
+        let events = {
+            let mut core = core.lock();
+            match core.handle_payload(bytes) {
+                Ok(outcome) => events_from_inbound(outcome, &directory),
+                Err(e) => {
+                    tracing::warn!("inbound handle_payload failed: {e:?}");
+                    vec![Event::InboundError {
+                        message: e.to_string(),
+                    }]
+                }
+            }
+        };
+        for event in events {
+            if event_tx.send(event).is_err() {
+                return false; // application dropped the receiver
+            }
+        }
+        true
+    };
     loop {
         select! {
             recv(inbound) -> msg => {
                 let Ok(bytes) = msg else {
                     return; // transport's sender dropped
                 };
-                let events = {
-                    let mut core = core.lock();
-                    match core.handle_payload(&bytes) {
-                        Ok(outcome) => events_from_inbound(outcome, &directory),
-                        Err(e) => {
-                            tracing::warn!("inbound handle_payload failed: {e:?}");
-                            vec![Event::InboundError {
-                                message: e.to_string(),
-                            }]
-                        }
-                    }
+                if !process(&bytes) {
+                    return;
+                }
+            }
+            recv(ingest) -> msg => {
+                // #235: off-node ciphertext (e.g. BLE). Same processing as inbound.
+                let Ok(bytes) = msg else {
+                    return; // ingest sender dropped (client gone)
                 };
-                for event in events {
-                    if event_tx.send(event).is_err() {
-                        return; // application dropped the receiver
-                    }
+                if !process(&bytes) {
+                    return;
                 }
             }
             recv(wakeup_events) -> msg => {
@@ -550,7 +727,9 @@ fn convo_events(outcome: ConvoOutcome, directory: &impl AccountDirectory) -> Vec
     let ConvoOutcome {
         convo_id,
         content,
+        extra,
         members_changed,
+        epoch_desync,
     } = outcome;
     let convo_id: Arc<str> = Arc::from(convo_id);
     let mut events = Vec::new();
@@ -563,8 +742,28 @@ fn convo_events(outcome: ConvoOutcome, directory: &impl AccountDirectory) -> Vec
             sender,
         });
     }
+    // #289: messages recovered from the future-epoch buffer when a commit landed,
+    // in the order they were reprocessed.
+    for c in extra {
+        if let Ok(sender) = decode_sender(directory, &c.encoded_credential) {
+            events.push(Event::MessageReceived {
+                convo_id: Arc::clone(&convo_id),
+                content: c.bytes,
+                sender,
+            });
+        }
+    }
     if members_changed {
-        events.push(Event::ConversationMembersChanged { convo_id });
+        events.push(Event::ConversationMembersChanged {
+            convo_id: Arc::clone(&convo_id),
+        });
+    }
+    // #348: the local member fell behind the group's epoch and cannot recover
+    // in-band — surface it so the UI can prompt the user to ask to be re-added.
+    if epoch_desync {
+        events.push(Event::ConversationDesynced {
+            convo_id: Arc::clone(&convo_id),
+        });
     }
     events
 }

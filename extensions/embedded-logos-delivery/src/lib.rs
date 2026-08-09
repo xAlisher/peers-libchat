@@ -87,6 +87,23 @@ impl DeliveryService for EmbeddedLogosDelivery {
     ) -> Result<(), <Self as DeliveryService>::Error> {
         self.inner.subscribe(&content_topic_for(delivery_address))
     }
+
+    /// #237: pause/resume the embedded node's Waku networking (filter/lightpush +
+    /// subscriptions) while keeping the node — and the MLS engine — alive.
+    fn set_active(&mut self, active: bool) -> Result<(), DeliveryError> {
+        self.inner.set_active(active)
+    }
+
+    /// #292: force an immediate store pull on all active topics (app foreground).
+    fn catchup_now(&mut self) -> Result<(), DeliveryError> {
+        self.inner.catchup_now()
+    }
+
+    /// #239: drain envelopes buffered while paused (e.g. an offline create's
+    /// welcome), to carry over BLE. `(delivery_address_or_topic, wire_bytes)`.
+    fn take_pending_outbound(&mut self) -> Vec<(String, Vec<u8>)> {
+        self.inner.take_pending()
+    }
 }
 
 // Teaching the service the inbound half makes it a full client transport, so

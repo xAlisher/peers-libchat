@@ -20,7 +20,10 @@ fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
 
     match target_os.as_str() {
-        "macos" | "linux" => {}
+        // android is treated like linux: only the relocatable path is supported
+        // (see below) — the absolute-stamp path needs patchelf on the host lib
+        // which we don't do for a cross-compiled ship-into-APK artifact.
+        "macos" | "linux" | "android" => {}
         other => panic!("unsupported OS for logos-delivery transport: {other}"),
     }
 

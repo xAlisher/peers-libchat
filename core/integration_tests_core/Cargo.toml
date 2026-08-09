@@ -22,6 +22,10 @@ chat-sqlite = { workspace = true }
 storage = { workspace = true }
 
 # External dependencies (sorted)
+blake2 = "0.10"
+chat-proto = { workspace = true } # repin: was 37ec98a1, bumped to workspace (948f4ad6, #184 store types)
+hex = "0.4.3"
+prost = "0.14.1"
 tempfile = "3"
 tracing = "0.1.44"
 tracing-subscriber = "0.3"
