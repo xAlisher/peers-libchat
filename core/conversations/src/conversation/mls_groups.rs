@@ -8,6 +8,7 @@ use crate::{
     ChatError, ExternalServices, Signer,
     conversation::{
         ConvoBase,
+        graph_hiding::{GraphSeal, random_group_secret_extension},
         mls_extensions::{
             ConvoMetaInfo, GROUP_METADATA_EXTENSION_TYPE, capabilities_with_group_metadata,
         },
@@ -18,6 +19,10 @@ use crate::{
 
 pub trait HasMlsConvo {
     fn mls_group(&self) -> &MlsGroup;
+
+    fn graph_seal(&self) -> Option<&GraphSeal> {
+        None
+    }
 }
 
 impl<T: HasMlsConvo + ?Sized> ConvoBase for T {
@@ -61,6 +66,14 @@ impl<T: HasMlsConvo + ?Sized> ConvoBase for T {
 
         res.map(Into::into)
     }
+
+    fn route_tag(&self) -> Option<&str> {
+        self.graph_seal().map(GraphSeal::route_tag)
+    }
+
+    fn try_route(&self, hint: &str, sealed: &[u8]) -> Option<Vec<u8>> {
+        self.graph_seal()?.try_route(hint, sealed)
+    }
 }
 
 // A message stays readable until one this many newer from its sender is
@@ -71,10 +84,13 @@ const OUT_OF_ORDER_TOLERANCE: u32 = 32;
 pub fn group_create_config(name: &str, desc: &str) -> MlsGroupCreateConfig {
     let meta = ConvoMetaInfo::new(name, desc);
 
-    let extensions = Extensions::from_vec(vec![Extension::Unknown(
-        GROUP_METADATA_EXTENSION_TYPE,
-        UnknownExtension(meta.to_extension_bytes()),
-    )])
+    let extensions = Extensions::from_vec(vec![
+        random_group_secret_extension(),
+        Extension::Unknown(
+            GROUP_METADATA_EXTENSION_TYPE,
+            UnknownExtension(meta.to_extension_bytes()),
+        ),
+    ])
     .expect("compile time validated");
 
     MlsGroupCreateConfig::builder()

@@ -91,8 +91,20 @@ fn invite_for_another_installation_is_rejected() {
         .create_direct_convo_v1(pax_account)
         .expect("saro create convo with pax");
 
-    let (for_raya, _) = harness.raya().ds().poll().expect("invite for raya");
-    let (for_pax, info) = harness.pax().ds().poll().expect("invite for pax");
+    // With Peers' shared global content-topic, Pax's delivery queue also sees
+    // Saro's sealed commit for Raya's conversation before Pax's own inbox
+    // Welcome. Poll until we get each client's actual InboxV2 invite frame
+    // (whose payload decodes as an InboxV2Frame, whereas sealed global frames
+    // are opaque AEAD ciphertext).
+    let poll_invite = |ds: &mut components::LocalBroadcaster| loop {
+        let (bytes, info) = ds.poll().expect("invite");
+        let env = EnvelopeV1::decode(bytes.as_slice()).expect("envelope");
+        if env.conversation_hint.len() != 32 {
+            return (bytes, info);
+        }
+    };
+    let (for_raya, _) = poll_invite(harness.raya().ds());
+    let (for_pax, info) = poll_invite(harness.pax().ds());
 
     // Raya's Welcome, addressed to Pax's inbox.
     let mut forged = EnvelopeV1::decode(for_raya.as_slice()).expect("envelope");

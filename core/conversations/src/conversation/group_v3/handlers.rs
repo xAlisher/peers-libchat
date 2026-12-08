@@ -7,6 +7,7 @@ use prost::Message as _;
 use sds::Event;
 use tracing::{debug, warn};
 
+use crate::conversation::graph_hiding::GLOBAL_TOPIC;
 use crate::conversation::mls_utils::EpochFingerprint;
 use crate::service_context::ServiceContext;
 use crate::{
@@ -16,8 +17,7 @@ use crate::{
 
 use super::payloads::{EncryptedSdsMessage, GroupV3FrameType, GroupV3Packet};
 use super::{
-    DeferredCommit, Frame, GroupV3Convo, MAX_LATER_EPOCH_MSGS, debug_events,
-    delivery_address_from_id, trace,
+    DeferredCommit, Frame, GroupV3Convo, MAX_LATER_EPOCH_MSGS, debug_events, trace,
 };
 
 impl GroupV3Convo {
@@ -117,10 +117,7 @@ impl GroupV3Convo {
         if delivery_msg_ids.is_empty() {
             return None;
         }
-        if let Err(e) = cx
-            .ds
-            .fetch_messages(&delivery_address_from_id(&self.convo_id), &delivery_msg_ids)
-        {
+        if let Err(e) = cx.ds.fetch_messages(GLOBAL_TOPIC, &delivery_msg_ids) {
             warn!(convo = %self.convo_id, error = %e, "failed to fetch missing messages");
             return Some(debug_events::sds_fetch_failed(delivery_msg_ids));
         }

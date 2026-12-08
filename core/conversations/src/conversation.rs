@@ -1,4 +1,5 @@
 mod direct_v1;
+pub mod graph_hiding;
 pub mod group_v1;
 mod group_v2;
 mod group_v3;
@@ -101,6 +102,19 @@ pub(crate) trait ConvoBase {
     // the return type is Option<_> to support legacy ConvoTypes which
     // are being phased out.
     fn metadata(&self) -> Option<ConvoMetadata>;
+
+    /// Opaque graph-hiding route tag (`EnvelopeV1.conversation_hint` on
+    /// `GLOBAL_TOPIC`), or `None` for conversation kinds that don't use
+    /// outer-sealed routing (e.g. legacy `GroupV2`).
+    fn route_tag(&self) -> Option<&str> {
+        None
+    }
+
+    /// Verify `hint` against this conversation's `route_tag` and open the
+    /// outer AEAD seal, returning the inner payload bytes.
+    fn try_route(&self, _hint: &str, _sealed: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// Group-only operations.

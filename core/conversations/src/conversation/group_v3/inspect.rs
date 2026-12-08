@@ -9,18 +9,21 @@ use prost::Message as _;
 use super::external::{EpochBeacon, verify_beacon};
 use super::payloads::{EncryptedSdsMessage, GroupV3External, GroupV3ExternalKind, GroupV3Packet};
 use super::sealed::{self, ReAddRequest, SealedKind, SealedPayload};
+use crate::conversation::graph_hiding::{GLOBAL_TOPIC, test_registry};
 use crate::inbox_v2::MlsEphemeralPqProvider;
 use crate::proto::EnvelopeV1;
 use crate::{AddressedEnvelope, SignerKey};
 
-/// The address a GroupV3 conversation listens on.
-pub fn delivery_address(convo_id: &str) -> String {
-    super::delivery_address_from_id(convo_id)
+/// The address a GroupV3 conversation listens on (Peers global graph-hiding topic).
+pub fn delivery_address(_convo_id: &str) -> String {
+    GLOBAL_TOPIC.to_string()
 }
 
 fn message(data: &[u8]) -> Option<EncryptedSdsMessage> {
     let envelope = EnvelopeV1::decode(data).ok()?;
-    EncryptedSdsMessage::decode(envelope.payload.as_ref()).ok()
+    let inner = test_registry::unseal(&envelope.conversation_hint, envelope.payload.as_ref())
+        .unwrap_or_else(|| envelope.payload.to_vec());
+    EncryptedSdsMessage::decode(inner.as_slice()).ok()
 }
 
 fn external_kind(data: &[u8]) -> Option<GroupV3ExternalKind> {
@@ -99,5 +102,7 @@ pub fn unsigned_readd(
     )
     .ok()?;
     let packet = GroupV3Packet::external(GroupV3External::sealed(msg));
-    Some(EncryptedSdsMessage::outside_sds(&packet).into_envelope(convo_id.to_string()))
+    let inner = EncryptedSdsMessage::outside_sds(&packet).encode_to_vec();
+    test_registry::wrap_for_convo(convo_id, &inner)
+        .or_else(|| Some(EncryptedSdsMessage::outside_sds(&packet).into_envelope(convo_id.to_string())))
 }

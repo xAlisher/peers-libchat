@@ -7,6 +7,7 @@ use openmls::{
 };
 use std::io::{Read, Write};
 
+use crate::conversation::graph_hiding::GROUP_SECRET_EXTENSION_TYPE;
 use crate::types::ConvoMetadata;
 
 /// MLS extension type carrying our [`ConvoMetadata`]. In the private-use
@@ -14,10 +15,21 @@ use crate::types::ConvoMetadata;
 pub const GROUP_METADATA_EXTENSION_TYPE: u16 = 0xFF01;
 
 pub fn capabilities_with_group_metadata() -> Capabilities {
+    capabilities_for(true)
+}
+
+/// Capabilities advertising Peers' unknown group-context extensions.
+/// `GROUP_SECRET_EXTENSION_TYPE` (0xFF02) is always advertised; metadata (0xFF01)
+/// only for named groups.
+pub fn capabilities_for(has_meta: bool) -> Capabilities {
+    let mut ext_types = vec![ExtensionType::Unknown(GROUP_SECRET_EXTENSION_TYPE)];
+    if has_meta {
+        ext_types.push(ExtensionType::Unknown(GROUP_METADATA_EXTENSION_TYPE));
+    }
     Capabilities::new(
         None, // default protocol versions
         None, // default ciphersuites
-        Some(&[ExtensionType::Unknown(GROUP_METADATA_EXTENSION_TYPE)]),
+        Some(&ext_types),
         None, // default proposal types
         None, // default credential types
     )

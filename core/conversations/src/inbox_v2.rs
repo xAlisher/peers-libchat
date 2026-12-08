@@ -21,6 +21,7 @@ use crate::RegistrationService;
 use crate::conversation::GroupV1Convo;
 use crate::conversation::GroupV2Convo;
 use crate::conversation::Identified as _;
+use crate::conversation::graph_hiding::GROUP_SECRET_EXTENSION_TYPE;
 use crate::conversation::mls_extensions::GROUP_METADATA_EXTENSION_TYPE;
 use crate::conversation::{GroupConvo, GroupV3Convo};
 use crate::outcomes::ConversationClass;
@@ -260,6 +261,7 @@ impl InboxV2 {
                 ExtensionType::ApplicationId,
                 ExtensionType::LastResort,
                 ExtensionType::Unknown(GROUP_METADATA_EXTENSION_TYPE),
+                ExtensionType::Unknown(GROUP_SECRET_EXTENSION_TYPE),
             ])
             .build();
         let a = KeyPackage::builder()

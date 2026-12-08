@@ -1,4 +1,5 @@
 use crate::causal_history::{CausalHistoryStore, DeliveryAck, MissingMessage};
+use crate::conversation::graph_hiding::GLOBAL_TOPIC;
 use crate::conversation::{
     ConversationIdRef, DirectV1Convo, GroupV1Convo, GroupV2Convo, GroupV3Convo, Identified,
     MessageId, SyncState,
@@ -38,6 +39,8 @@ pub struct Core<S: ExternalServices> {
     pq_inbox: InboxV2,
     // Cache of loaded conversations
     cached_convos: HashMap<String, ConvoTypeOwned<S>>,
+    // Graph-hiding Phase 1b: opaque route_tag -> convo_id index.
+    route_index: HashMap<String, String>,
 }
 
 // Constructors live on the `(DS, RS, CS)` form: `S` can't be inferred backwards
@@ -104,6 +107,8 @@ where
         store: CS,
     ) -> Result<Self, ChatError> {
         let pq_inbox = InboxV2::new(&ident, &mut delivery).map_err(ChatError::generic)?;
+        // Graph-hiding Phase 1b: subscribe the single global content-topic once.
+        delivery.subscribe(GLOBAL_TOPIC).map_err(ChatError::generic)?;
         let mls_identity = MlsIdentityProvider::new(ident);
         let mls_provider = MlsEphemeralPqProvider::new().map_err(ChatError::generic)?;
         let causal = CausalHistoryStore::new();
@@ -125,6 +130,7 @@ where
             },
             pq_inbox,
             cached_convos: HashMap::new(),
+            route_index: HashMap::new(),
         })
     }
 }
@@ -513,20 +519,44 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         delivery_info: Option<&DeliveryInfo>,
     ) -> Result<PayloadOutcome, ChatError> {
         let env = EnvelopeV1::decode(payload)?;
+        let hint = env.conversation_hint;
 
-        // TODO: Impl Conversation hinting
-        let convo_id = env.conversation_hint;
-
-        match convo_id {
-            c if c == self.pq_inbox.id() => self.dispatch_to_inbox2(&env.payload),
-            c if self.cached_convos.contains_key(&c) => self
-                .dispatch_to_convo(&c, &env.payload, delivery_info)
-                .map(Into::into),
-            c if self.services.store.has_conversation(&c)? => self
-                .dispatch_to_convo(&c, &env.payload, delivery_info)
-                .map(Into::into),
-            _ => Ok(PayloadOutcome::Empty),
+        if hint == self.pq_inbox.id() {
+            return self.dispatch_to_inbox2(&env.payload);
         }
+
+        // Graph-hiding path: opaque route_tag -> convo_id -> AEAD unseal -> inner dispatch.
+        if let Some(convo_id) = self.route_index.get(&hint).cloned() {
+            let unsealed = self
+                .cached_convos
+                .get(&convo_id)
+                .and_then(|c| c.try_route(&hint, &env.payload));
+            return match unsealed {
+                Some(inner) => self
+                    .dispatch_to_convo(&convo_id, &inner, delivery_info)
+                    .map(Into::into),
+                None => Ok(PayloadOutcome::Empty),
+            };
+        }
+
+        // Non-sealed fallback (e.g. legacy GroupV2). Refuse unsealed cleartext frames
+        // targeting a sealed conversation (prevents downgrade bypass via raw convo_id).
+        if let Some(convo) = self.cached_convos.get(&hint) {
+            if convo.route_tag().is_some() {
+                return Ok(PayloadOutcome::Empty);
+            }
+            return self
+                .dispatch_to_convo(&hint, &env.payload, delivery_info)
+                .map(Into::into);
+        }
+
+        if self.services.store.has_conversation(&hint)? {
+            return self
+                .dispatch_to_convo(&hint, &env.payload, delivery_info)
+                .map(Into::into);
+        }
+
+        Ok(PayloadOutcome::Empty)
     }
 
     // Dispatch encrypted payload to the post-quantum inbox.
@@ -542,6 +572,9 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
             };
             // A re-add we asked for: the same conversation, rejoined.
             if replaces {
+                if let Some(tag) = convo.route_tag() {
+                    self.route_index.insert(tag.to_string(), convo_id.clone());
+                }
                 self.cached_convos.insert(convo_id.clone(), convo);
                 return Ok(PayloadOutcome::Convo(ConvoOutcome {
                     convo_id,
@@ -637,9 +670,14 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
     }
 
     fn register_convo(&mut self, convo: ConvoTypeOwned<S>) -> Result<(), ChatError> {
-        match self.cached_convos.entry(convo.id().to_string()) {
+        let convo_id = convo.id().to_string();
+        let route_tag = convo.route_tag().map(str::to_string);
+        match self.cached_convos.entry(convo_id.clone()) {
             Entry::Occupied(_) => Err(ChatError::generic("Convo already exists. Cannot save")),
             Entry::Vacant(slot) => {
+                if let Some(tag) = route_tag {
+                    self.route_index.insert(tag, convo_id);
+                }
                 slot.insert(convo);
                 Ok(())
             }
@@ -829,6 +867,20 @@ impl<S: ExternalServices> ConvoBase for ConvoTypeOwned<S> {
         match self {
             ConvoTypeOwned::Group(group_convo) => group_convo.metadata(),
             ConvoTypeOwned::Direct(convo) => convo.metadata(),
+        }
+    }
+
+    fn route_tag(&self) -> Option<&str> {
+        match self {
+            ConvoTypeOwned::Group(group_convo) => group_convo.route_tag(),
+            ConvoTypeOwned::Direct(convo) => convo.route_tag(),
+        }
+    }
+
+    fn try_route(&self, hint: &str, sealed: &[u8]) -> Option<Vec<u8>> {
+        match self {
+            ConvoTypeOwned::Group(group_convo) => group_convo.try_route(hint, sealed),
+            ConvoTypeOwned::Direct(convo) => convo.try_route(hint, sealed),
         }
     }
 }

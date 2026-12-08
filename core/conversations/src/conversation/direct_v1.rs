@@ -108,4 +108,12 @@ impl ConvoBase for DirectV1Convo {
     fn metadata(&self) -> Option<ConvoMetadata> {
         None
     }
+
+    fn route_tag(&self) -> Option<&str> {
+        self.inner_group.route_tag()
+    }
+
+    fn try_route(&self, hint: &str, sealed: &[u8]) -> Option<Vec<u8>> {
+        self.inner_group.try_route(hint, sealed)
+    }
 }

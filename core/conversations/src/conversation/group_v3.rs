@@ -38,6 +38,7 @@ use sds::{Channel, Config, SDSRecord, StartPoint};
 use tracing::field::{Empty, display};
 use tracing::{Span, debug, info, instrument, warn};
 
+use crate::conversation::graph_hiding::{GLOBAL_TOPIC, GraphSeal};
 use crate::conversation::group_v3::payloads::GroupV3Header;
 use crate::conversation::mls_groups::{HasMlsConvo, create_group, group_join_config};
 use crate::conversation::mls_trace::record::{ConvoId, Short};
@@ -112,6 +113,7 @@ enum DeferredCommit {
 pub struct GroupV3Convo {
     convo_id: String,
     mls_group: MlsGroup,
+    graph_seal: GraphSeal,
     channel: Channel,
     deferred_commits: HashMap<EpochFingerprint, DeferredCommit>,
     finality: finality::Timeout,
@@ -202,11 +204,13 @@ impl GroupV3Convo {
         start: Option<StartPoint>,
     ) -> Result<Self, ChatError> {
         let convo_id = hex::encode(mls_group.group_id().as_slice());
+        let graph_seal = GraphSeal::from_group(&mls_group);
         let channel = create_sds_channel(cx, &convo_id, start)?;
         Ok(Self {
             epoch_data: EpochData::from_group(&mls_group),
             convo_id,
             mls_group,
+            graph_seal,
             channel,
             deferred_commits: HashMap::default(),
             finality: finality::Timeout::new(COMMIT_FINALIZE_TIMEOUT),
@@ -318,9 +322,9 @@ fn forget_held_group<S: ExternalServices>(
 
 impl GroupV3Convo {
     fn init<S: ExternalServices>(&self, cx: &mut ServiceContext<S>) -> Result<(), ChatError> {
-        // Configure the delivery service to listen for the required delivery addresses.
+        // Configure the delivery service to listen on the global graph-hiding topic.
         cx.ds
-            .subscribe(&delivery_address_from_id(&self.convo_id))
+            .subscribe(GLOBAL_TOPIC)
             .map_err(ChatError::generic)?;
         cx.wakeup_service
             .wakeup_in(SDS_TICK_INTERVAL, self.convo_id.clone());
@@ -517,7 +521,8 @@ impl GroupV3Convo {
         record: SDSRecord,
     ) -> Result<(), SendError> {
         let message_id = record.header.message_id.clone();
-        let env = EncryptedSdsMessage::from_record(record).into_envelope(self.id().to_owned());
+        let inner = EncryptedSdsMessage::from_record(record).encode_to_vec();
+        let env = self.graph_seal.wrap_envelope(&inner);
         if let Some(delivery_msg_id) = cx
             .ds
             .publish_tracked(env, &self.convo_id, &message_id)
@@ -536,7 +541,7 @@ impl GroupV3Convo {
         cx: &mut ServiceContext<S>,
         message: EncryptedSdsMessage,
     ) -> Result<(), SendError> {
-        Self::publish_envelope(cx, message.into_envelope(self.convo_id.to_string()))
+        Self::publish_envelope(cx, self.graph_seal.wrap_envelope(&message.encode_to_vec()))
     }
 
     fn publish_envelope<S: ExternalServices>(
@@ -873,5 +878,9 @@ impl Debuggable for GroupV3Convo {
 impl HasMlsConvo for GroupV3Convo {
     fn mls_group(&self) -> &MlsGroup {
         &self.mls_group
+    }
+
+    fn graph_seal(&self) -> Option<&GraphSeal> {
+        Some(&self.graph_seal)
     }
 }

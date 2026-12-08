@@ -2,7 +2,6 @@
 /// Properties:
 ///     - Harvest Now Decrypt Later (HNDL) protection provided by XWING
 ///     - Multiple
-use blake2::{Blake2b, Digest, digest::consts::U6};
 use chat_proto::logoschat::encryption::{EncryptedPayload, Plaintext, encrypted_payload};
 use chat_proto::logoschat::reliability::ReliablePayload;
 use openmls::prelude::tls_codec::Deserialize;
@@ -11,6 +10,10 @@ use prost::Message as _;
 use std::collections::{HashSet, VecDeque};
 use tracing::debug;
 
+use crate::conversation::graph_hiding::{
+    GLOBAL_TOPIC, GraphSeal, random_group_secret_extension,
+};
+use crate::conversation::mls_extensions::capabilities_for;
 use crate::conversation::{ConversationIdRef, MessageId};
 use crate::identity::{Signer, SignerKey, SignerRef};
 use crate::inbox_v2::MlsProvider;
@@ -24,7 +27,6 @@ use crate::{
     conversation::{ChatError, Convo, ConvoBase, Debuggable, GroupConvo, Identified, Typed},
     outcomes::{Content, ConvoOutcome, Observation},
     service_traits::KeyPackageProvider,
-    types::AddressedEncryptedPayload,
 };
 
 const OUTBOUND_HASH_CACHE_SIZE: usize = 25;
@@ -36,6 +38,7 @@ const OUT_OF_ORDER_TOLERANCE: u32 = 32;
 pub struct GroupV1Convo {
     mls_group: MlsGroup,
     convo_id: String,
+    graph_seal: GraphSeal,
     // Cache outbound message Id's to filter out re-entrant messages
     outbound_msgs: VecDeque<String>,
 }
@@ -61,11 +64,13 @@ impl GroupV1Convo {
         )
         .unwrap();
         let convo_id = hex::encode(mls_group.group_id().as_slice());
+        let graph_seal = GraphSeal::from_group(&mls_group);
         Self::subscribe(&mut cx.ds, &convo_id)?;
 
         Ok(Self {
             mls_group,
             convo_id,
+            graph_seal,
             outbound_msgs: VecDeque::new(),
         })
     }
@@ -84,11 +89,13 @@ impl GroupV1Convo {
                 .map_err(ChatError::generic)?;
 
         let convo_id = hex::encode(mls_group.group_id().as_slice());
+        let graph_seal = GraphSeal::from_group(&mls_group);
         Self::subscribe(&mut cx.ds, &convo_id)?;
 
         Ok(Self {
             mls_group,
             convo_id,
+            graph_seal,
             outbound_msgs: VecDeque::new(),
         })
     }
@@ -102,28 +109,34 @@ impl GroupV1Convo {
             .map_err(ChatError::generic)?
             .ok_or_else(|| ChatError::NoConvo("mls group not found".into()))?;
 
+        let graph_seal = GraphSeal::from_group(&mls_group);
         Self::subscribe(&mut cx.ds, &convo_id)?;
 
         Ok(GroupV1Convo {
             mls_group,
             convo_id,
+            graph_seal,
             outbound_msgs: VecDeque::new(),
         })
     }
 
     // Configure the delivery service to listen for the required delivery addresses.
-    fn subscribe(ds: &mut impl DeliveryService, convo_id: &str) -> Result<(), ChatError> {
-        ds.subscribe(&Self::delivery_address_from_id(convo_id))
+    fn subscribe(ds: &mut impl DeliveryService, _convo_id: &str) -> Result<(), ChatError> {
+        ds.subscribe(GLOBAL_TOPIC)
             .map_err(ChatError::generic)?;
 
         Ok(())
     }
 
     fn mls_create_config() -> MlsGroupCreateConfig {
+        let extensions = Extensions::from_vec(vec![random_group_secret_extension()])
+            .expect("compile time validated");
         MlsGroupCreateConfig::builder()
             .ciphersuite(crate::inbox_v2::CIPHER_SUITE)
+            .capabilities(capabilities_for(false))
             .use_ratchet_tree_extension(true) // This is handy for now, until there is central store for this data
             .sender_ratchet_configuration(Self::sender_ratchet_config())
+            .with_group_context_extensions(extensions)
             .build()
     }
 
@@ -136,18 +149,6 @@ impl GroupV1Convo {
     fn sender_ratchet_config() -> SenderRatchetConfiguration {
         let default = SenderRatchetConfiguration::default();
         SenderRatchetConfiguration::new(OUT_OF_ORDER_TOLERANCE, default.maximum_forward_distance())
-    }
-
-    fn delivery_address_from_id(convo_id: &str) -> String {
-        let hash = Blake2b::<U6>::new()
-            .chain_update("delivery_addr|")
-            .chain_update(convo_id)
-            .finalize();
-        hex::encode(hash)
-    }
-
-    fn delivery_address(&self) -> String {
-        Self::delivery_address_from_id(&self.convo_id)
     }
 
     /// Fetch a signer's KeyPackage from the registry. Members are signer
@@ -232,16 +233,13 @@ impl GroupV1Convo {
             let _ = self.outbound_msgs.remove(0);
         }
 
-        // Wrap in Payload frames
-        let aep = AddressedEncryptedPayload {
-            delivery_address: self.delivery_address(),
-            data: EncryptedPayload {
-                encryption: Some(encrypted_payload::Encryption::Plaintext(Plaintext {
-                    payload: msg_bytes.into(),
-                })),
-            },
+        // Wrap in Payload frames, then outer-seal onto GLOBAL_TOPIC under route_tag
+        let enc = EncryptedPayload {
+            encryption: Some(encrypted_payload::Encryption::Plaintext(Plaintext {
+                payload: msg_bytes.into(),
+            })),
         };
-        let env = aep.into_envelope(self.convo_id.clone());
+        let env = self.graph_seal.wrap_envelope(&enc.encode_to_vec());
 
         // Send via DS
         cx.ds
@@ -519,5 +517,13 @@ impl ConvoBase for GroupV1Convo {
 
     fn metadata(&self) -> Option<ConvoMetadata> {
         None
+    }
+
+    fn route_tag(&self) -> Option<&str> {
+        Some(self.graph_seal.route_tag())
+    }
+
+    fn try_route(&self, hint: &str, sealed: &[u8]) -> Option<Vec<u8>> {
+        self.graph_seal.try_route(hint, sealed)
     }
 }
