@@ -57,8 +57,12 @@ pub fn content_topic_for(delivery_address: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct P2pConfig {
     pub preset: String,
+    pub mode: String,
     pub port: u16,
     pub log_level: String,
+    pub service_node: Option<String>,
+    pub extra_entry_nodes: Vec<String>,
+    pub local_storage_path: Option<String>,
 }
 
 impl Default for P2pConfig {
@@ -67,8 +71,12 @@ impl Default for P2pConfig {
     fn default() -> Self {
         Self {
             preset: "logos.test".into(),
+            mode: "Core".into(),
             port: 0,
             log_level: "ERROR".into(),
+            service_node: None,
+            extra_entry_nodes: Vec::new(),
+            local_storage_path: None,
         }
     }
 }
@@ -79,6 +87,10 @@ struct Shared {
     inner: BlockingDeliveryNode,
     // Feeds the fetch thread, which ends once this is dropped.
     fetches: Sender<Fetch>,
+    // Retained so callers (e.g. BLE ingest or catch-up) can feed the same inbound queue.
+    inbound_tx: Sender<InboundPayload>,
+    // Fallback store peer multiaddr when pinned to a single service node.
+    service_node: Option<String>,
     _runtime: Runtime,
 }
 
@@ -132,16 +144,40 @@ impl EmbeddedLogosDelivery {
             .enable_all()
             .build()
             .map_err(|e| DeliveryError::Startup(e.to_string()))?;
-        let inner = BlockingDeliveryNode::start(
-            DeliveryConfig::default()
-                .preset(cfg.preset)
-                .tcp_port(cfg.port)
-                // QUIC listens on UDP at the TCP port number, so discv5 cannot share it.
-                .discv5_udp_port(0)
-                .log_level(cfg.log_level)
-                .wait_for_connection(CONNECT_WAIT),
-            runtime.handle().clone(),
-        )?;
+        let mut delivery_cfg = DeliveryConfig::default()
+            .preset(cfg.preset)
+            .mode(cfg.mode)
+            .tcp_port(cfg.port)
+            // QUIC listens on UDP at the TCP port number, so discv5 cannot share it.
+            .discv5_udp_port(0)
+            .log_level(cfg.log_level)
+            .wait_for_connection(CONNECT_WAIT);
+        if let Some(ref node) = cfg.service_node {
+            let mut entries = vec![node.clone()];
+            let is_loopback =
+                node.starts_with("/ip4/127.0.0.1/") || node.starts_with("/ip6/::1/");
+            if !is_loopback {
+                entries.extend(cfg.extra_entry_nodes.iter().cloned());
+            }
+            delivery_cfg = delivery_cfg
+                .option("entryNodes", serde_json::json!(entries))
+                .option("filternode", serde_json::json!(node))
+                .option("lightpushnode", serde_json::json!(node))
+                .option("storenode", serde_json::json!(node))
+                .option("configuredStoreNodesOnly", serde_json::json!(true));
+            // Private mode routes delivery via a local Tor loopback relay: disable all
+            // direct UDP/DNS/Kademlia discovery so nothing bypasses Tor.
+            if is_loopback {
+                delivery_cfg = delivery_cfg
+                    .option("discv5Discovery", serde_json::json!(false))
+                    .option("dnsDiscovery", serde_json::json!(false))
+                    .option("enableKadDiscovery", serde_json::json!(false));
+            }
+        }
+        if let Some(ref path) = cfg.local_storage_path {
+            delivery_cfg = delivery_cfg.option("localStoragePath", serde_json::json!(path));
+        }
+        let inner = BlockingDeliveryNode::start(delivery_cfg, runtime.handle().clone())?;
         let (inbound_tx, inbound) = bounded(QUEUE_CAPACITY);
         let (reports_tx, reports) = bounded(QUEUE_CAPACITY);
         let (fetches, fetches_rx) = bounded::<Fetch>(QUEUE_CAPACITY);
@@ -153,6 +189,8 @@ impl EmbeddedLogosDelivery {
         let shared = Arc::new(Shared {
             inner,
             fetches,
+            inbound_tx: inbound_tx.clone(),
+            service_node: cfg.service_node,
             _runtime: runtime,
         });
         let node = Arc::downgrade(&shared);
@@ -183,21 +221,74 @@ impl EmbeddedLogosDelivery {
             .unsubscribe(&content_topic_for(delivery_address))
     }
 
+    /// Sender handle to inject out-of-band (e.g. BLE) payloads into the client's
+    /// inbound stream.
+    pub fn inbound_sender(&self) -> Sender<InboundPayload> {
+        self.shared.inbound_tx.clone()
+    }
+
+    /// Synchronous store catch-up for all `delivery_addresses` since `time_start_ns`
+    /// (Unix nanoseconds). Feeds any returned payloads into the inbound queue.
+    pub fn catchup_topics(
+        &self,
+        delivery_addresses: &[String],
+        time_start_ns: i64,
+    ) -> Result<(), DeliveryError> {
+        if delivery_addresses.is_empty() {
+            return Ok(());
+        }
+        let peer = self.store_peer()?;
+        let topics: Vec<String> = delivery_addresses
+            .iter()
+            .map(|a| content_topic_for(a))
+            .collect();
+        let query = StoreQuery {
+            include_data: true,
+            content_topics: topics,
+            time_start: Some(time_start_ns),
+            pagination_forward: true,
+            ..Default::default()
+        };
+        for page in self
+            .shared
+            .inner
+            .store_query_pages(query, &peer, FETCH_TIMEOUT)
+        {
+            let page = page?;
+            for stored in page.messages {
+                let Some(message) = stored
+                    .message
+                    .filter(|m| m.content_topic.starts_with(CHAT_TOPIC_PREFIX))
+                else {
+                    continue;
+                };
+                let payload = InboundPayload {
+                    data: message.payload,
+                    delivery_info: delivery_info(&stored.message_hash),
+                };
+                offer(&self.shared.inbound_tx, payload, "inbound");
+            }
+        }
+        Ok(())
+    }
+
     /// The addresses of a connected store peer, in the form a store query takes.
     fn store_peer(&self) -> Result<String, DeliveryError> {
         let peers = self.shared.inner.connected_peers_info()?;
-        let (peer_id, info) = peers
-            .iter()
-            .find(|(_, info)| {
-                !info.addresses.is_empty() && info.protocols.iter().any(|p| p == STORE_CODEC)
-            })
-            .ok_or_else(|| DeliveryError::Store("no connected store peer".into()))?;
-        Ok(info
-            .addresses
-            .iter()
-            .map(|address| format!("{address}/p2p/{peer_id}"))
-            .collect::<Vec<_>>()
-            .join(","))
+        if let Some((peer_id, info)) = peers.iter().find(|(_, info)| {
+            !info.addresses.is_empty() && info.protocols.iter().any(|p| p == STORE_CODEC)
+        }) {
+            return Ok(info
+                .addresses
+                .iter()
+                .map(|address| format!("{address}/p2p/{peer_id}"))
+                .collect::<Vec<_>>()
+                .join(","));
+        }
+        if let Some(ref pinned) = self.shared.service_node {
+            return Ok(pinned.clone());
+        }
+        Err(DeliveryError::Store("no connected store peer".into()))
     }
 }
 

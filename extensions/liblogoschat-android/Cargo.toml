@@ -1,0 +1,28 @@
+[package]
+name = "liblogoschat-android"
+version = "0.4.0"
+edition = "2024"
+license.workspace = true
+
+[lib]
+name = "logoschat"
+crate-type = ["cdylib"]
+
+[dependencies]
+account-log = { workspace = true }
+chat-sqlite = { workspace = true }
+components = { workspace = true }
+crossbeam-channel = { workspace = true }
+crypto = { workspace = true }
+embedded-logos-delivery = { workspace = true }
+libchat = { workspace = true }
+logos-account = { workspace = true }
+logos-chat = { workspace = true }
+logos-generic-chat = { workspace = true }
+
+base64 = "0.22"
+hex = "0.4.3"
+parking_lot = "0.12"
+serde_json = "1"
+sha2 = "0.10"
+tracing = "0.1"

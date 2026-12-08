@@ -13,6 +13,7 @@ members = [
     "crates/generic-chat",
     "extensions/components",
     "extensions/embedded-logos-delivery",
+    "extensions/liblogoschat-android",
     "extensions/message-store",
     "extensions/message-types",
     "extensions/sqlite",

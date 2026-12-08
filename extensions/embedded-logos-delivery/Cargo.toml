@@ -13,6 +13,7 @@ logos-generic-chat = { workspace = true }
 
 # External dependencies (sorted)
 hex = "0.4.3"
+serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 tracing = "0.1"
 

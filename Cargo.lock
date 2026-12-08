@@ -2197,6 +2197,7 @@ dependencies = [
  "libchat",
  "logos-delivery",
  "logos-generic-chat",
+ "serde_json",
  "tokio",
  "tracing",
 ]
@@ -3670,6 +3671,28 @@ checksum = "812e4fa89f3f5e34b47f928b22b1b78395a0d4ec23b1f583db635f128159d65f"
 dependencies = [
  "libcrux-secrets",
  "rand 0.9.4",
+]
+
+[[package]]
+name = "liblogoschat-android"
+version = "0.4.0"
+dependencies = [
+ "account",
+ "account-log",
+ "base64",
+ "chat-sqlite",
+ "components",
+ "crossbeam-channel",
+ "crypto",
+ "embedded-logos-delivery",
+ "hex",
+ "libchat",
+ "logos-chat",
+ "logos-generic-chat",
+ "parking_lot",
+ "serde_json",
+ "sha2 0.10.9",
+ "tracing",
 ]
 
 [[package]]
